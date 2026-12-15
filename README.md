@@ -216,27 +216,29 @@ it can't be predicted (BS.1116 § 2), replacing one challenger. A trial where it
 ranked last counts at half weight. Answers are never discarded for disagreeing with
 the rest (BS.1116 § 3.2.2).
 
-Against the simulated listener (8 runs each; quality is the remaining audible error,
-lower is better):
+Against the simulated listener (24 runs each; quality is the remaining audible error,
+lower is better), ranking sessions with half the trials against full A/B sessions:
 
-| Ideal / listener / length | A/B, all trials | Ranking, 35% | Ranking, 50% | Ranking, 100% |
-|---|---|---|---|---|
-| Bassy, typical, Short | 0.34 | 0.35 | 0.35 | 0.32 |
-| Bassy, typical, Medium | 0.24 | 0.26 | 0.22 | 0.16 |
-| Bright, typical, Short | 0.16 | 0.16 | 0.13 | 0.11 |
-| Bright, typical, Medium | 0.14 | 0.12 | 0.11 | 0.10 |
-| Bassy, sharp, Short | 0.31 | 0.32 | 0.31 | 0.30 |
-| Bassy, sharp, Medium | 0.15 | 0.14 | 0.11 | 0.09 |
-| Bright, sharp, Short | 0.09 | 0.08 | 0.08 | 0.07 |
-| Bright, sharp, Medium | 0.08 | 0.08 | 0.06 | 0.06 |
+| Ideal / listener / length | A/B, all trials | Ranking, 50% | Ranking, 50%, 1.5× noisier |
+|---|---|---|---|
+| Bassy, typical, Short | 0.34 | 0.34 | 0.35 |
+| Bassy, typical, Medium | 0.25 | 0.21 | 0.29 |
+| Bright, typical, Short | 0.14 | 0.12 | 0.13 |
+| Bright, typical, Medium | 0.15 | 0.11 | 0.17 |
+| Bassy, sharp, Short | 0.32 | 0.31 | |
+| Bassy, sharp, Medium | 0.15 | 0.11 | |
+| Bright, sharp, Short | 0.08 | 0.08 | |
+| Bright, sharp, Medium | 0.07 | 0.07 | |
 
-So a third of the trials as rankings matches A/B, and half beats it; ranking sessions
-use half. The simulation assumes judging one of four is as reliable as judging one of
-two. If it's 1.5× as noisy, rankings at 50% still match A/B (Medium 0.25 vs 0.24 bassy,
-0.17 vs 0.14 bright); at 35% they fall behind (0.39). At 2× noise ranking loses. A
-ranking also takes longer than an A/B answer (four to hear, not two); the listening
-time recorded with each answer will tell how much, and so whether half the trials
-really is less time. 3 EQs per trial did worse than 4 at the same number of trials.
+So half the trials as rankings is as good as A/B or better (in an 8-run sweep, a third
+of the trials roughly matched A/B, and the full count was better still). The
+simulation assumes judging one of four is as reliable as judging one of two: if it's
+1.5× as noisy (last column), rankings at 50% fall slightly behind on Medium; at 2× they
+lose clearly. A ranking also takes longer than an A/B answer (four to hear, not two);
+the listening time recorded with each answer will tell how much, and so whether half
+the trials really is less time. The hidden anchor costs nothing measurable (without
+it: 0.34, 0.19, 0.12, 0.12 for the typical rows). 3 EQs per trial did worse than 4 at
+the same number of trials.
 
 ### BS.1116 and BS.1534
 
