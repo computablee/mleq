@@ -145,6 +145,9 @@ pub struct Config {
     /// Scales the number of trials per stage (and in all) set by `length`. A ranking
     /// trial teaches more than an A/B one, so ranking sessions need fewer.
     pub budget_scale: f64,
+    /// Lapse rate of the likelihood (answers that are a coin flip); `None` chooses it
+    /// by evidence from [`LAPSE_GRID`].
+    pub lapse: Option<f64>,
 }
 
 impl Default for Config {
@@ -168,6 +171,7 @@ impl Default for Config {
             items: 2,
             anchor_share: 0.25,
             budget_scale: 1.0,
+            lapse: Some(0.0),
         }
     }
 }
@@ -366,6 +370,9 @@ pub struct Session {
     /// Scale of the per-song part of the preference, relative to `sigma_f`.
     #[serde(default = "default_song_ratio")]
     song_ratio: f64,
+    /// Lapse rate of the likelihood (chosen by evidence unless the config fixes it).
+    #[serde(default)]
+    lapse: f64,
     /// Pairwise perceptual distances between candidates.
     #[serde(skip)]
     dist: Vec<Vec<f64>>,
@@ -389,6 +396,8 @@ const SIGMA_F_GRID: [f64; 4] = [2.0, 4.0, 8.0, 16.0];
 const LAPSE_WEIGHT: f64 = 0.5;
 /// Per-song scale relative to the shared one, chosen by evidence.
 const SONG_RATIO_GRID: [f64; 5] = [0.0, 0.35, 0.7, 1.0, 1.5];
+/// Lapse rates to choose from by evidence.
+const LAPSE_GRID: [f64; 4] = [0.0, 0.03, 0.08, 0.15];
 
 fn default_song_ratio() -> f64 {
     0.35
@@ -430,6 +439,7 @@ impl Session {
             current_song: None,
             answers_on_song: 0,
             song_ratio: default_song_ratio(),
+            lapse: 0.0,
             dist: vec![],
             nodes: vec![],
             fit: None,
@@ -543,6 +553,11 @@ impl Session {
     pub fn planned_total(&self) -> Option<usize> {
         let stages = self.config.length.stages();
         self.config.length.total().map(|_| (0..stages).map(|s| self.stage_budget(s)).sum())
+    }
+
+    /// The likelihood's current lapse rate.
+    pub fn lapse(&self) -> f64 {
+        self.lapse
     }
 
     /// Planned trials in a stage.
@@ -949,39 +964,51 @@ impl Session {
             )
         };
         let reselect = m >= 4 && (self.fit.is_none() || m.is_power_of_two() || m % 40 == 0);
-        let mut best: Option<(f64, f64, f64, Vec<(CandidateId, Option<usize>)>, Fit)> = None;
-        let consider = |sf: f64, ell: f64, ratio: f64, best: &mut Option<(f64, f64, f64, _, Fit)>| {
+        type Best = Option<(f64, f64, f64, f64, Vec<(CandidateId, Option<usize>)>, Fit)>;
+        let mut best: Best = None;
+        let consider = |sf: f64, ell: f64, ratio: f64, lapse: f64, best: &mut Best| {
             let (nodes, comps) = self.comparisons(ratio);
             let k = self.node_kernel(&nodes, sf, ell, ratio);
             let warm = warm_for(&nodes, sf / self.sigma_f);
-            if let Some(f) = Fit::new(&k, nodes.len(), &comps, warm.as_deref())
-                && best.as_ref().is_none_or(|b| f.evidence > b.4.evidence)
+            if let Some(f) = Fit::new(&k, nodes.len(), &comps, warm.as_deref(), lapse)
+                && best.as_ref().is_none_or(|b| f.evidence > b.5.evidence)
             {
-                *best = Some((sf, ell, ratio, nodes, f));
+                *best = Some((sf, ell, ratio, lapse, nodes, f));
             }
         };
+        let lapse = self.config.lapse.unwrap_or(self.lapse);
         if reselect {
             for &sf in &SIGMA_F_GRID {
                 for &ell in &LENGTH_GRID {
-                    consider(sf, ell, self.song_ratio, &mut best);
+                    consider(sf, ell, self.song_ratio, lapse, &mut best);
+                }
+            }
+            if self.config.lapse.is_none()
+                && let Some((sf, ell, ratio)) = best.as_ref().map(|b| (b.0, b.1, b.2))
+            {
+                for &l in &LAPSE_GRID {
+                    if l != lapse {
+                        consider(sf, ell, ratio, l, &mut best);
+                    }
                 }
             }
             // Then how much songs matter, if there is more than one.
             if self.config.per_song && self.songs_used() > 1
                 && let Some((sf, ell, ..)) = best.as_ref().map(|b| (b.0, b.1))
             {
+                let lapse = best.as_ref().map_or(lapse, |b| b.3);
                 for &ratio in &SONG_RATIO_GRID {
                     if ratio != self.song_ratio {
-                        consider(sf, ell, ratio, &mut best);
+                        consider(sf, ell, ratio, lapse, &mut best);
                     }
                 }
             }
         }
         if best.is_none() {
-            consider(self.sigma_f, self.ell, self.song_ratio, &mut best);
+            consider(self.sigma_f, self.ell, self.song_ratio, lapse, &mut best);
         }
-        let Some((sf, ell, ratio, nodes, fit)) = best else { return };
-        (self.sigma_f, self.ell, self.song_ratio) = (sf, ell, ratio);
+        let Some((sf, ell, ratio, lapse, nodes, fit)) = best else { return };
+        (self.sigma_f, self.ell, self.song_ratio, self.lapse) = (sf, ell, ratio, lapse);
         self.nodes = nodes;
         let kss = sf * sf;
         let n = self.nodes.len();

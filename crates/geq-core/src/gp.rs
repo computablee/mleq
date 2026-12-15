@@ -8,6 +8,9 @@
 //! * **Likelihood**: Thurstone/probit, P(A preferred) = Φ((f_A − f_B) / √2). Ties ("no
 //!   preference", "can't hear a difference") count as half a win each way, which pulls
 //!   the two latent values together.
+//! * **Lapses**: with a lapse rate ε, P(A preferred) = ε/2 + (1 − ε)·Φ(·): an answer
+//!   can be a coin flip (a moment's inattention), so one surprising answer can't pin
+//!   the model down. W is clipped at 0 where that likelihood isn't log-concave.
 //! * **Posterior** by Laplace approximation: Newton's method with a non-diagonal W (as in
 //!   Chu & Ghahramani 2005, "Preference learning with Gaussian processes"), and the Laplace
 //!   evidence for choosing hyperparameters.
@@ -49,7 +52,7 @@ pub(crate) struct Fit {
 }
 
 impl Fit {
-    pub fn new(k: &[f64], n: usize, comps: &[Comparison], warm: Option<&[f64]>) -> Option<Fit> {
+    pub fn new(k: &[f64], n: usize, comps: &[Comparison], warm: Option<&[f64]>, lapse: f64) -> Option<Fit> {
         let l = cholesky(k, n)?;
         let mut f = vec![0.0; n];
         if let Some(w) = warm {
@@ -57,11 +60,11 @@ impl Fit {
         }
         let objective = |f: &[f64]| -> f64 {
             let a = solve_llt(&l, n, f);
-            log_lik(f, comps) - 0.5 * dot(f, &a)
+            log_lik(f, comps, lapse) - 0.5 * dot(f, &a)
         };
         let mut psi = objective(&f);
         for _ in 0..50 {
-            let (g, w) = grad_hess(&f, comps);
+            let (g, w) = grad_hess(&f, comps, lapse);
             let r = cholesky(&m_matrix(&l, n, &w), n)?;
             // f_new = L M⁻¹ Lᵀ (W f + g)
             let mut b = g.clone();
@@ -91,11 +94,11 @@ impl Fit {
                 break;
             }
         }
-        let (_, w) = grad_hess(&f, comps);
+        let (_, w) = grad_hess(&f, comps, lapse);
         let r = cholesky(&m_matrix(&l, n, &w), n)?;
         let alpha = solve_llt(&l, n, &f);
         let half_logdet: f64 = (0..n).map(|i| r[i * n + i].ln()).sum();
-        let evidence = log_lik(&f, comps) - 0.5 * dot(&f, &alpha) - half_logdet;
+        let evidence = log_lik(&f, comps, lapse) - 0.5 * dot(&f, &alpha) - half_logdet;
         Some(Fit { f, alpha, l, r, evidence })
     }
 
@@ -176,30 +179,42 @@ fn erfc(x: f64) -> f64 {
     if x >= 0.0 { r } else { 2.0 - r }
 }
 
-fn log_lik(f: &[f64], comps: &[Comparison]) -> f64 {
+/// log P(win) at `z` with lapse rate `lapse`, and its derivative q = d log P / dz.
+fn log_p_and_q(z: f64, lapse: f64) -> (f64, f64) {
+    let (lp, r) = log_phi_and_ratio(z);
+    if lapse <= 0.0 {
+        return (lp, r);
+    }
+    let cdf = lp.exp();
+    let p = 0.5 * lapse + (1.0 - lapse) * cdf;
+    (p.ln(), (1.0 - lapse) * r * cdf / p)
+}
+
+fn log_lik(f: &[f64], comps: &[Comparison], lapse: f64) -> f64 {
     comps
         .iter()
         .map(|&(i, j, y, wt)| {
             let z = (f[i] - f[j]) / NOISE_SCALE;
-            wt * (y * log_phi_and_ratio(z).0 + (1.0 - y) * log_phi_and_ratio(-z).0)
+            wt * (y * log_p_and_q(z, lapse).0 + (1.0 - y) * log_p_and_q(-z, lapse).0)
         })
         .sum()
 }
 
 /// Gradient of the log likelihood, and W = −Hessian as a list of (i, j, w) terms, each
 /// meaning w · (e_i − e_j)(e_i − e_j)ᵀ.
-fn grad_hess(f: &[f64], comps: &[Comparison]) -> (Vec<f64>, Vec<(usize, usize, f64)>) {
+fn grad_hess(f: &[f64], comps: &[Comparison], lapse: f64) -> (Vec<f64>, Vec<(usize, usize, f64)>) {
     let mut g = vec![0.0; f.len()];
     let mut w = Vec::with_capacity(comps.len());
     for &(i, j, y, wt) in comps {
         let z = (f[i] - f[j]) / NOISE_SCALE;
-        let (_, rp) = log_phi_and_ratio(z);
-        let (_, rm) = log_phi_and_ratio(-z);
+        let (_, rp) = log_p_and_q(z, lapse);
+        let (_, rm) = log_p_and_q(-z, lapse);
         let d1 = wt * (y * rp - (1.0 - y) * rm);
         let d2 = wt * (-y * rp * (z + rp) - (1.0 - y) * rm * (-z + rm));
         g[i] += d1 / NOISE_SCALE;
         g[j] -= d1 / NOISE_SCALE;
-        w.push((i, j, -d2 / (NOISE_SCALE * NOISE_SCALE)));
+        // Not log-concave with lapses: keep W positive semi-definite.
+        w.push((i, j, (-d2 / (NOISE_SCALE * NOISE_SCALE)).max(0.0)));
     }
     (g, w)
 }
@@ -338,10 +353,10 @@ mod tests {
         let k = kernel(&dist, n, 4.0, 1.0);
         let win = |a, b| (a, b, 1.0, 1.0);
         let comps = [win(1, 0), win(2, 1), win(3, 2), win(1, 0), win(2, 1), win(3, 2)];
-        let fit = Fit::new(&k, n, &comps, None).unwrap();
+        let fit = Fit::new(&k, n, &comps, None, 0.0).unwrap();
         assert!(fit.f[0] < fit.f[1] && fit.f[1] < fit.f[2] && fit.f[2] < fit.f[3], "{:?}", fit.f);
         // A tie pulls two latents together.
-        let tie = Fit::new(&k, n, &[(0, 1, 0.5, 1.0), (0, 1, 0.5, 1.0), win(2, 3)], None).unwrap();
+        let tie = Fit::new(&k, n, &[(0, 1, 0.5, 1.0), (0, 1, 0.5, 1.0), win(2, 3)], None, 0.0).unwrap();
         assert!((tie.f[0] - tie.f[1]).abs() < 1e-6);
         // Uncertainty is lower at a heard candidate than far away.
         let near: Vec<f64> = (0..n).map(|i| k_of(dist[3][i], 4.0, 1.0)).collect();

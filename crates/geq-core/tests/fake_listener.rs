@@ -30,6 +30,8 @@ struct FakeListener {
     /// Judgement noise in a ranking, relative to an A/B comparison (1 = each pair in a
     /// ranking is judged as reliably as an A/B pair; more = ranking several is harder).
     rank_noise: f64,
+    /// Share of answers that are a coin flip (inattention): a random preference or order.
+    lapse: f64,
     rng: Rng,
 }
 
@@ -44,6 +46,7 @@ impl FakeListener {
             song_shifts: vec![],
             song: 0,
             rank_noise: 1.0,
+            lapse: 0.0,
             rng: Rng::seed_from_u64(seed ^ 0x5eed),
         }
     }
@@ -97,6 +100,9 @@ impl FakeListener {
         if heard < self.jnd {
             return Answer::NoDifference;
         }
+        if self.lapse > 0.0 && self.rng.random_bool(self.lapse) {
+            return if self.rng.random_bool(0.5) { Answer::PreferA } else { Answer::PreferB };
+        }
         let du = self.utility_now(a) - self.utility_now(b) + self.noise * normal(&mut self.rng);
         if du.abs() < self.indifference {
             Answer::NoPreference
@@ -125,6 +131,13 @@ impl FakeListener {
         }
         if (0..k).all(|i| (i + 1..k).all(|j| !heard[i][j])) {
             return (vec![0; k], true);
+        }
+        if self.lapse > 0.0 && self.rng.random_bool(self.lapse) {
+            let mut ranks: Vec<u8> = (0..k as u8).collect();
+            for i in (1..k).rev() {
+                ranks.swap(i, self.rng.random_range(0..=i));
+            }
+            return (ranks, false);
         }
         let sd = self.noise / std::f64::consts::SQRT_2 * self.rank_noise;
         let u: Vec<f64> = curves.iter().map(|c| self.utility_now(c) + sd * normal(&mut self.rng)).collect();
@@ -607,10 +620,12 @@ fn benchmark_ranking() {
                 let mut finals = vec![];
                 let mut trials = 0;
                 let mut anchors = (0, 0);
+                let mut lapses = vec![];
                 for seed in 0..seeds {
                     let mut listener = FakeListener::new(&[&ideal], seed);
                     listener.rank_noise = rank_noise;
                     listener.l1 = env("GEQ_L1").is_some_and(|v| v == "1");
+                    listener.lapse = env("GEQ_LAPSE").and_then(|v| v.parse().ok()).unwrap_or(0.0);
                     if sharp {
                         (listener.jnd, listener.noise, listener.indifference) = (0.15, 0.08, 0.04);
                     }
@@ -621,6 +636,11 @@ fn benchmark_ranking() {
                         budget_scale: scale,
                         early_stop: false,
                         initial_jnd_db: listener.jnd.min(0.35),
+                        lapse: match env("GEQ_MODEL_LAPSE").as_deref() {
+                            Some("auto") => None,
+                            Some(v) => Some(v.parse().unwrap()),
+                            None => Some(0.0),
+                        },
                         ..Config::default()
                     };
                     let mut s = Session::new(config, Some(seed));
@@ -631,16 +651,18 @@ fn benchmark_ranking() {
                     finals.push(-listener.utility(&s.candidate(s.leaders()[0].id).curve) / flat);
                     let a = s.progress().anchors;
                     anchors = (anchors.0 + a.0, anchors.1 + a.1);
+                    lapses.push(s.lapse());
                 }
                 let mean = finals.iter().sum::<f64>() / finals.len() as f64;
                 println!(
-                    "{ideal_name:9} {} {:6} {} EQs/trial, anchor {:.2}: {trials:3} trials -> {mean:.2}  (anchors ranked last {}/{})",
+                    "{ideal_name:9} {} {:6} {} EQs/trial, anchor {:.2}: {trials:3} trials -> {mean:.2}  (anchors ranked last {}/{}, model lapse {:.3})",
                     if sharp { "sharp  " } else { "typical" },
                     format!("{length:?}"),
                     items,
                     anchor_share,
                     anchors.0,
-                    anchors.1
+                    anchors.1,
+                    lapses.iter().sum::<f64>() / lapses.len() as f64
                 );
             }
         }
