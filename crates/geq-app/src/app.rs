@@ -827,11 +827,17 @@ impl App {
             ui.colored_label(Color32::YELLOW, "Load a track from the library first.");
         }
         ui.label(RichText::new("Session length").strong());
-        ui.label(RichText::new("Assuming ~15 s per comparison. Longer sessions get closer, \
-                                especially if your answers are consistent. You can stop early or \
-                                keep going at any point.").weak());
+        ui.label(RichText::new("Assuming ~15 s per A/B comparison and ~30 s per ranking. Longer \
+                                sessions get closer, especially if your answers are consistent. \
+                                You can stop early or keep going at any point.").weak());
+        let scale = if self.rank_trials { RANK_BUDGET_SCALE } else { 1.0 };
+        let unit = if self.rank_trials { "rankings" } else { "comparisons" };
         for l in Length::ALL {
-            ui.radio_value(&mut self.length, l, l.label());
+            let label = match l.total() {
+                Some(n) => format!("{} ({} {unit})", l.label(), (n as f64 * scale).round()),
+                None => l.label().to_string(),
+            };
+            ui.radio_value(&mut self.length, l, label);
         }
         ui.add_space(8.0);
         ui.label(RichText::new("Trials").strong());
@@ -847,7 +853,14 @@ impl App {
         ui.horizontal(|ui| {
             if ui.add_enabled(has_track, egui::Button::new("Start a new session")).clicked() {
                 let config = if self.rank_trials {
-                    Config { length: self.length, items: 4, budget_scale: RANK_BUDGET_SCALE, ..Config::default() }
+                    Config {
+                        length: self.length,
+                        items: 4,
+                        budget_scale: RANK_BUDGET_SCALE,
+                        // A ranking holds several comparisons: rotate songs after fewer.
+                        switch_song_every: 6,
+                        ..Config::default()
+                    }
                 } else {
                     Config { length: self.length, ..Config::default() }
                 };

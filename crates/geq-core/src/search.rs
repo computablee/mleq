@@ -58,11 +58,11 @@ impl Length {
 
     pub fn label(self) -> &'static str {
         match self {
-            Length::Short => "Short: about 20 minutes (80 comparisons). Tonal balance only.",
-            Length::Medium => "Medium: about 40 minutes (160 comparisons). Tonal balance, then bands.",
+            Length::Short => "Short: about 20 minutes. Tonal balance only.",
+            Length::Medium => "Medium: about 40 minutes. Tonal balance, then bands.",
             Length::Long => {
-                "Long: about an hour (240 comparisons), over several sittings if you like. \
-                 Adds band widths and narrow peaks."
+                "Long: about an hour, over several sittings if you like. Adds band widths and \
+                 narrow peaks."
             }
             Length::Endless => "Endless: all stages; keep refining until you're happy.",
         }
