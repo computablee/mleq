@@ -334,6 +334,30 @@ impl Genome {
         Some(out)
     }
 
+    /// The point a fraction `t` of the way from `self` to `other`: gains linearly,
+    /// frequencies and Qs geometrically; `t` outside 0..1 extrapolates (kept within each
+    /// gene's ranges). Genes are matched by position; extra (structural) genes of either
+    /// side are taken from `self`. Locked genes don't move.
+    pub fn lerp(&self, other: &Genome, t: f64) -> Genome {
+        let mut out = self.clone();
+        let n = self.genes.len().min(other.genes.len());
+        for i in 0..n {
+            if self.genes[i].locked || self.genes[i].structural != other.genes[i].structural {
+                continue;
+            }
+            let (a, b) = (&self.genes[i].filter, &other.genes[i].filter);
+            let f = &mut out.genes[i].filter;
+            f.gain_db = a.gain_db + t * (b.gain_db - a.gain_db);
+            f.freq = a.freq * (b.freq / a.freq).powf(t);
+            f.q = a.q * (b.q / a.q).powf(t);
+            let g = &mut out.genes[i];
+            g.filter.gain_db = g.filter.gain_db.clamp(g.gain_range.0, g.gain_range.1);
+            g.filter.freq = g.filter.freq.clamp(g.freq_range.0, g.freq_range.1);
+            g.filter.q = g.filter.q.clamp(g.q_range.0, g.q_range.1);
+        }
+        out
+    }
+
     /// Uniform crossover with occasional blending. Both parents must be in the same stage.
     pub fn crossover(&self, other: &Genome, rng: &mut Rng) -> Genome {
         let mut out = self.clone();

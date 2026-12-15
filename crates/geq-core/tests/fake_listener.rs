@@ -8,7 +8,7 @@
 
 use geq_core::curve::{perceptual_distance, response_curve};
 use geq_core::dsp::{Filter, FilterKind::*};
-use geq_core::search::{Answer, Config, Item, Length, Session};
+use geq_core::search::{Answer, Config, Item, LINE_RANGE, Length, Session};
 use geq_core::rng::{normal, Rng};
 use rand::{RngExt, SeedableRng};
 
@@ -143,6 +143,22 @@ impl FakeListener {
     }
 }
 
+impl FakeListener {
+    /// Drag a slider along `curve_at(t)` for t in [`LINE_RANGE`] and stop where it sounds
+    /// best. The judgement noise is a random tilt along the slider (a whole sweep is
+    /// heard at once, so errors are smooth, not independent per position), and any
+    /// position within the indifference band of the best is as likely as the best.
+    fn slide(&mut self, curve_at: impl Fn(f64) -> Vec<f64>) -> f64 {
+        let (lo, hi) = LINE_RANGE;
+        let ts: Vec<f64> = (0..=40).map(|i| lo + (hi - lo) * i as f64 / 40.0).collect();
+        let tilt = self.noise * self.rank_noise * normal(&mut self.rng);
+        let p: Vec<f64> = ts.iter().map(|&t| self.utility_now(&curve_at(t)) + tilt * (t - 0.5)).collect();
+        let max = p.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let near: Vec<usize> = (0..ts.len()).filter(|&i| p[i] >= max - self.indifference).collect();
+        ts[near[self.rng.random_range(0..near.len())]]
+    }
+}
+
 /// Answer `n` trials (the session advances stages by itself, per its `Length`). A
 /// listener with several songs switches to another one when the session suggests it.
 fn run(session: &mut Session, listener: &mut FakeListener, n: usize) {
@@ -153,6 +169,11 @@ fn run(session: &mut Session, listener: &mut FakeListener, n: usize) {
             session.set_song(Some(&format!("song {}", listener.song)));
         }
         let t = session.current_trial();
+        if t.slider {
+            let pos = listener.slide(|x| session.line_genome(&t, x).curve());
+            session.choose_on_line(pos, None);
+            continue;
+        }
         if !t.is_pair() || t.anchor.is_some() {
             let curves: Vec<Vec<f64>> = t
                 .items()
@@ -616,7 +637,9 @@ fn benchmark_ranking() {
                     }
                     let config = Config {
                         length,
-                        items,
+                        slider: items == 1,
+                        line_weight: env("GEQ_LINE_WEIGHT").and_then(|v| v.parse().ok()).unwrap_or(1.0),
+                        items: items.max(2),
                         anchor_share,
                         budget_scale: scale,
                         early_stop: false,

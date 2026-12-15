@@ -145,6 +145,12 @@ pub struct Config {
     /// Scales the number of trials per stage (and in all) set by `length`. A ranking
     /// trial teaches more than an A/B one, so ranking sessions need fewer.
     pub budget_scale: f64,
+    /// Slider trials (sequential line search, Koyama et al. 2017): instead of choosing
+    /// between fixed EQs, the listener drags along a line from the best EQ through a
+    /// promising challenger (extended past both) and stops where it sounds best.
+    pub slider: bool,
+    /// Weight of each "chosen point beats this reference point" comparison.
+    pub line_weight: f64,
 }
 
 impl Default for Config {
@@ -168,6 +174,8 @@ impl Default for Config {
             items: 2,
             anchor_share: 0.25,
             budget_scale: 1.0,
+            slider: false,
+            line_weight: 1.0,
         }
     }
 }
@@ -212,6 +220,22 @@ pub struct Trial {
     pub anchor: Option<usize>,
     /// Set when this trial repeats a comparison from record `n`.
     pub check_of: Option<usize>,
+    /// A slider trial along the line from `a` (at 0) through `b` (at 1); see
+    /// [`LINE_RANGE`].
+    #[serde(default)]
+    pub slider: bool,
+}
+
+/// Slider range along a line trial's `a` (0) → `b` (1) line.
+pub const LINE_RANGE: (f64, f64) = (-0.5, 1.5);
+
+/// The answer to a slider trial: the chosen point, and the points it was judged better
+/// than (the slider's ends and the two EQs the line was built from).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LineAnswer {
+    pub t: f64,
+    pub chosen: CandidateId,
+    pub refs: Vec<CandidateId>,
 }
 
 /// What plays in one position of a trial.
@@ -223,7 +247,7 @@ pub enum Item {
 
 impl Trial {
     fn pair(id: u64, a: CandidateId, b: CandidateId, check_of: Option<usize>) -> Self {
-        Self { id, a, b, c: None, d: None, anchor: None, check_of }
+        Self { id, a, b, c: None, d: None, anchor: None, check_of, slider: false }
     }
 
     /// The candidates, in order (without the anchor).
@@ -274,6 +298,9 @@ pub struct Record {
     /// Ranking trials: "they all sound the same".
     #[serde(default)]
     pub all_same: bool,
+    /// Slider trials.
+    #[serde(default)]
+    pub line: Option<LineAnswer>,
     pub distance_db: f64,
     pub stage: usize,
     /// The song the answer was given on (index into the session's songs).
@@ -809,6 +836,52 @@ impl Session {
             answer,
             ranks,
             all_same,
+            line: None,
+            distance_db: d,
+            stage: self.stage,
+            song: self.current_song,
+            listening,
+        });
+        self.refit();
+    }
+
+    /// The EQ at position `t` of a slider trial's line.
+    pub fn line_genome(&self, trial: &Trial, t: f64) -> Genome {
+        self.candidates[trial.a].genome.lerp(&self.candidates[trial.b].genome, t)
+    }
+
+    /// Answer a slider trial: the position the listener settled on.
+    pub fn choose_on_line(&mut self, t: f64, listening: Option<Listening>) {
+        let Some(trial) = self.pending.take() else {
+            return;
+        };
+        let t = t.clamp(LINE_RANGE.0, LINE_RANGE.1);
+        let point = |s: &mut Self, t: f64| -> CandidateId {
+            if t.abs() < 0.02 {
+                trial.a
+            } else if (t - 1.0).abs() < 0.02 {
+                trial.b
+            } else {
+                let g = s.line_genome(&trial, t);
+                s.add_candidate(g)
+            }
+        };
+        let chosen = point(self, t);
+        let mut refs = vec![];
+        for r in [LINE_RANGE.0, 0.0, 1.0, LINE_RANGE.1] {
+            if (r - t).abs() > 0.05 {
+                refs.push(point(self, r));
+            }
+        }
+        self.trials_since_check += 1;
+        let d = self.dist[trial.a][trial.b];
+        self.answers_on_song += 1;
+        self.records.push(Record {
+            trial,
+            answer: None,
+            ranks: None,
+            all_same: false,
+            line: Some(LineAnswer { t, chosen, refs }),
             distance_db: d,
             stage: self.stage,
             song: self.current_song,
@@ -877,6 +950,14 @@ impl Session {
                     Answer::NoPreference | Answer::NoDifference => 0.5,
                 };
                 comps.push((node(r.trial.a, r.song), node(r.trial.b, r.song), score, 1.0));
+                continue;
+            }
+            if let Some(line) = &r.line {
+                for &rf in &line.refs {
+                    // Too close to tell apart: a tie.
+                    let score = if self.dist[line.chosen][rf] < self.jnd_db { 0.5 } else { 1.0 };
+                    comps.push((node(line.chosen, r.song), node(rf, r.song), score, self.config.line_weight));
+                }
                 continue;
             }
             let Some(ranks) = &r.ranks else { continue };
@@ -1181,6 +1262,12 @@ impl Session {
             };
             return self.trial_with(parent, genome);
         }
+        if self.config.slider {
+            let end = self.add_candidate(picked.swap_remove(0).0);
+            let mut t = Trial::pair(self.next_id(), parent, end, None);
+            t.slider = true;
+            return t;
+        }
         if picked.len() == 1 && anchor.is_none() {
             return self.trial_with(parent, picked.pop().unwrap().0);
         }
@@ -1200,6 +1287,7 @@ impl Session {
             d: ids.get(3).copied(),
             anchor,
             check_of: None,
+            slider: false,
         }
     }
 
