@@ -30,7 +30,7 @@
 //!   so often, so the shared part sees several recordings.
 
 use crate::curve::perceptual_distance;
-use crate::dsp::Filter;
+use crate::dsp::{Filter, FilterKind};
 use crate::genome::{Genome, STAGES, StageSpec};
 use crate::gp::{Comparison, Fit, k_of, phi};
 use crate::rng::{self, Rng};
@@ -134,6 +134,17 @@ pub struct Config {
     pub per_song: bool,
     /// Suggest switching songs after this many answers on the same one (0 = never).
     pub switch_song_every: usize,
+    /// EQs per trial: 2 for A/B, up to [`MAX_ITEMS`] for a ranking trial (the best so far
+    /// plus challengers, ranked by the listener). Checks stay A/B.
+    pub items: usize,
+    /// Share of ranking trials in which one challenger is replaced by a hidden anchor: a
+    /// deliberately bad version of the best EQ (treble cut hard above 3.5 kHz, after the
+    /// MUSHRA low anchor). Not ranking it last flags a lapse of attention, and that
+    /// trial counts for less.
+    pub anchor_share: f64,
+    /// Scales the number of trials per stage (and in all) set by `length`. A ranking
+    /// trial teaches more than an A/B one, so ranking sessions need fewer.
+    pub budget_scale: f64,
 }
 
 impl Default for Config {
@@ -154,6 +165,9 @@ impl Default for Config {
             stop_min_answers: 20,
             per_song: true,
             switch_song_every: 12,
+            items: 2,
+            anchor_share: 0.25,
+            budget_scale: 1.0,
         }
     }
 }
@@ -179,13 +193,57 @@ impl Answer {
     }
 }
 
+/// Most EQs in one trial.
+pub const MAX_ITEMS: usize = 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Trial {
     pub id: u64,
     pub a: CandidateId,
     pub b: CandidateId,
-    /// Set when this trial repeats record `n` with A and B swapped.
+    /// Ranking trials: further candidates.
+    #[serde(default)]
+    pub c: Option<CandidateId>,
+    #[serde(default)]
+    pub d: Option<CandidateId>,
+    /// Ranking trials: the position (0 = first) at which the hidden anchor plays; the
+    /// candidates fill the other positions in order.
+    #[serde(default)]
+    pub anchor: Option<usize>,
+    /// Set when this trial repeats a comparison from record `n`.
     pub check_of: Option<usize>,
+}
+
+/// What plays in one position of a trial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Item {
+    Candidate(CandidateId),
+    Anchor,
+}
+
+impl Trial {
+    fn pair(id: u64, a: CandidateId, b: CandidateId, check_of: Option<usize>) -> Self {
+        Self { id, a, b, c: None, d: None, anchor: None, check_of }
+    }
+
+    /// The candidates, in order (without the anchor).
+    pub fn candidates(&self) -> Vec<CandidateId> {
+        [Some(self.a), Some(self.b), self.c, self.d].into_iter().flatten().collect()
+    }
+
+    /// What plays in each position, in display order.
+    pub fn items(&self) -> Vec<Item> {
+        let mut items: Vec<Item> = self.candidates().into_iter().map(Item::Candidate).collect();
+        if let Some(pos) = self.anchor {
+            items.insert(pos.min(items.len()), Item::Anchor);
+        }
+        items
+    }
+
+    /// An A/B trial (the only kind the A/B answers apply to).
+    pub fn is_pair(&self) -> bool {
+        self.items().len() == 2
+    }
 }
 
 /// How the listener got to an answer, measured by the app. Recorded for later analysis
@@ -198,12 +256,24 @@ pub struct Listening {
     pub switches: u32,
     /// The song was changed (or scrubbed through) while deciding.
     pub fiddled: bool,
+    /// The volume was changed while deciding (ITU-R BS.1116-3 § 8.4: listening level
+    /// should stay fixed, and changes be noted).
+    #[serde(default)]
+    pub volume_changed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     pub trial: Trial,
-    pub answer: Answer,
+    /// The answer to an A/B trial.
+    #[serde(default)]
+    pub answer: Option<Answer>,
+    /// The answer to a ranking trial: a rank per position (0 = best; equal = tie).
+    #[serde(default)]
+    pub ranks: Option<Vec<u8>>,
+    /// Ranking trials: "they all sound the same".
+    #[serde(default)]
+    pub all_same: bool,
     pub distance_db: f64,
     pub stage: usize,
     /// The song the answer was given on (index into the session's songs).
@@ -239,6 +309,8 @@ pub struct Progress {
     pub profiles: usize,
     /// (consistent, checked) repeat comparisons.
     pub consistency: (u32, u32),
+    /// (ranked last, presented) hidden anchors.
+    pub anchors: (u32, u32),
     /// Planned number of comparisons (`None` for endless).
     pub planned: Option<usize>,
     /// The planned number of comparisons has been reached.
@@ -276,6 +348,8 @@ pub struct Session {
     next_trial_id: u64,
     trials_since_check: usize,
     consistency: (u32, u32),
+    #[serde(default)]
+    anchors: (u32, u32),
     /// Model hyperparameters: preference scale and length scale (dB).
     sigma_f: f64,
     ell: f64,
@@ -311,6 +385,8 @@ pub struct Session {
 }
 
 const SIGMA_F_GRID: [f64; 4] = [2.0, 4.0, 8.0, 16.0];
+/// Weight of a ranking whose hidden anchor wasn't ranked last (a lapse of attention).
+const LAPSE_WEIGHT: f64 = 0.5;
 /// Per-song scale relative to the shared one, chosen by evidence.
 const SONG_RATIO_GRID: [f64; 5] = [0.0, 0.35, 0.7, 1.0, 1.5];
 
@@ -346,6 +422,7 @@ impl Session {
             next_trial_id: 0,
             trials_since_check: 0,
             consistency: (0, 0),
+            anchors: (0, 0),
             sigma_f: 4.0,
             ell: 1.25,
             quiet: 0,
@@ -449,8 +526,9 @@ impl Session {
             jnd_db: self.jnd_db,
             profiles: self.leaders().len(),
             consistency: self.consistency,
-            planned: self.config.length.total(),
-            finished: self.config.length.total().is_some_and(|t| self.records.len() >= t),
+            anchors: self.anchors,
+            planned: self.planned_total(),
+            finished: self.planned_total().is_some_and(|t| self.records.len() >= t),
             converged: self.stage + 1 >= stage_count && self.stage_converged(),
             songs: self.songs_used(),
             answers_on_song: self.answers_on_song,
@@ -459,6 +537,18 @@ impl Session {
                 && self.answers_on_song >= self.config.switch_song_every,
             song_effect: if self.config.per_song && self.songs_used() > 1 { self.song_ratio } else { 0.0 },
         }
+    }
+
+    /// Planned trials in all (`None` for endless).
+    pub fn planned_total(&self) -> Option<usize> {
+        let stages = self.config.length.stages();
+        self.config.length.total().map(|_| (0..stages).map(|s| self.stage_budget(s)).sum())
+    }
+
+    /// Planned trials in a stage.
+    pub fn stage_budget(&self, stage: usize) -> usize {
+        let b = self.config.length.stage_budget()[stage];
+        if b == usize::MAX { b } else { ((b as f64 * self.config.budget_scale).round() as usize).max(1) }
     }
 
     fn songs_used(&self) -> usize {
@@ -580,7 +670,7 @@ impl Session {
         if let Some(t) = self.pending {
             return t;
         }
-        let budget = self.config.length.stage_budget()[self.stage];
+        let budget = self.stage_budget(self.stage);
         if self.records.len() - self.stage_start_record >= budget || self.stage_converged() {
             self.advance_stage();
         }
@@ -593,27 +683,14 @@ impl Session {
         self.answer_with(answer, None);
     }
 
-    /// Answer the current trial, with how the listener got there (see [`Listening`]).
+    /// Answer the current (A/B) trial, with how the listener got there (see [`Listening`]).
     pub fn answer_with(&mut self, answer: Answer, listening: Option<Listening>) {
         let Some(trial) = self.pending.take() else {
             return;
         };
         let d = self.dist[trial.a][trial.b];
-
-        // A repeat on another song says nothing about consistency: the song changed.
-        if let Some(orig) = trial.check_of.filter(|&o| self.records[o].song == self.current_song) {
-            // The repeat shows the original pair swapped.
-            let consistent = match (self.records[orig].answer.favours_a(), answer.favours_a()) {
-                (Some(x), Some(y)) => x != y,
-                _ => false,
-            };
-            self.consistency.1 += 1;
-            self.consistency.0 += consistent as u32;
-        } else if trial.check_of.is_none() {
-            self.trials_since_check += 1;
-        }
-        self.answers_on_song += 1;
-
+        let preferred = answer.favours_a().map(|a| if a { trial.a } else { trial.b });
+        self.count_check(&trial, preferred);
         match answer {
             Answer::NoDifference => {
                 if d > self.jnd_db {
@@ -624,9 +701,128 @@ impl Session {
             _ => {}
         }
         self.jnd_db = self.jnd_db.clamp(0.15, 2.0);
+        self.push_record(trial, Some(answer), None, false, d, listening);
+    }
 
-        self.records.push(Record { trial, answer, distance_db: d, stage: self.stage, song: self.current_song, listening });
+    /// Answer the current trial with a ranking: a rank per position in
+    /// [`Trial::items`] order (0 = best; equal ranks are ties). `all_same`: the listener
+    /// can't hear any difference between them. Works for A/B trials too.
+    pub fn rank(&mut self, ranks: &[u8], all_same: bool, listening: Option<Listening>) {
+        let Some(trial) = self.pending.take() else {
+            return;
+        };
+        let items = trial.items();
+        if ranks.len() != items.len() {
+            self.pending = Some(trial);
+            return;
+        }
+        let cands: Vec<(CandidateId, u8)> = items
+            .iter()
+            .zip(ranks)
+            .filter_map(|(it, &r)| match it {
+                Item::Candidate(c) => Some((*c, r)),
+                Item::Anchor => None,
+            })
+            .collect();
+        if let Some(pos) = trial.anchor {
+            self.anchors.1 += 1;
+            if cands.iter().all(|&(_, r)| r < ranks[pos]) {
+                self.anchors.0 += 1;
+            }
+        }
+        if trial.is_pair() {
+            let preferred = match ranks[0].cmp(&ranks[1]) {
+                std::cmp::Ordering::Less => Some(trial.a),
+                std::cmp::Ordering::Greater => Some(trial.b),
+                _ => None,
+            };
+            self.count_check(&trial, preferred);
+        } else {
+            self.trials_since_check += 1;
+        }
+        // Hearing threshold: told apart below it pulls it down; "all the same" above it
+        // pushes it up.
+        let pairs: Vec<(f64, bool)> = (0..cands.len())
+            .flat_map(|i| (i + 1..cands.len()).map(move |j| (i, j)))
+            .map(|(i, j)| (self.dist[cands[i].0][cands[j].0], cands[i].1 != cands[j].1))
+            .collect();
+        if all_same {
+            let widest = pairs.iter().map(|p| p.0).fold(0.0, f64::max);
+            if widest > self.jnd_db {
+                self.jnd_db += 0.35 * (widest - self.jnd_db);
+            }
+        } else if let Some(d) = pairs.iter().filter(|p| p.1).map(|p| p.0).reduce(f64::min)
+            && d < self.jnd_db
+        {
+            self.jnd_db += 0.35 * (d - self.jnd_db);
+        }
+        self.jnd_db = self.jnd_db.clamp(0.15, 2.0);
+        let d = self.dist[trial.a][trial.b];
+        self.push_record(trial, None, Some(ranks.to_vec()), all_same, d, listening);
+    }
+
+    /// Consistency bookkeeping for a check trial: did the listener prefer the same one?
+    fn count_check(&mut self, trial: &Trial, preferred: Option<CandidateId>) {
+        // A repeat on another song says nothing about consistency: the song changed.
+        if let Some(orig) = trial.check_of.filter(|&o| self.records[o].song == self.current_song) {
+            let before = self.preferred_of(&self.records[orig], trial.a, trial.b);
+            self.consistency.1 += 1;
+            self.consistency.0 += (before.is_some() && before == preferred) as u32;
+        } else if trial.check_of.is_none() {
+            self.trials_since_check += 1;
+        }
+    }
+
+    /// Which of `x` and `y` a record preferred, if it compared them.
+    fn preferred_of(&self, r: &Record, x: CandidateId, y: CandidateId) -> Option<CandidateId> {
+        if let Some(a) = r.answer {
+            let (ta, tb) = (r.trial.a, r.trial.b);
+            if !((ta, tb) == (x, y) || (ta, tb) == (y, x)) {
+                return None;
+            }
+            return a.favours_a().map(|fa| if fa { ta } else { tb });
+        }
+        let ranks = r.ranks.as_ref()?;
+        let rank_of = |c: CandidateId| {
+            r.trial.items().iter().position(|it| *it == Item::Candidate(c)).map(|i| ranks[i])
+        };
+        let (rx, ry) = (rank_of(x)?, rank_of(y)?);
+        match rx.cmp(&ry) {
+            std::cmp::Ordering::Less => Some(x),
+            std::cmp::Ordering::Greater => Some(y),
+            _ => None,
+        }
+    }
+
+    fn push_record(
+        &mut self,
+        trial: Trial,
+        answer: Option<Answer>,
+        ranks: Option<Vec<u8>>,
+        all_same: bool,
+        d: f64,
+        listening: Option<Listening>,
+    ) {
+        self.answers_on_song += 1;
+        self.records.push(Record {
+            trial,
+            answer,
+            ranks,
+            all_same,
+            distance_db: d,
+            stage: self.stage,
+            song: self.current_song,
+            listening,
+        });
         self.refit();
+    }
+
+    /// The hidden anchor of a trial: the trial's first candidate with the treble cut
+    /// hard above 3.5 kHz (after the MUSHRA low anchor, a 3.5 kHz low-pass).
+    pub fn anchor_filters(&self, trial: &Trial) -> Vec<Filter> {
+        let mut f = self.filters(trial.a);
+        f.push(Filter::new(FilterKind::HighShelf, 3500.0, -15.0, 0.71));
+        f
     }
 
     /// Move to the next, more detailed stage, if this session's length includes one.
@@ -672,18 +868,50 @@ impl Session {
                 nodes.len() - 1
             })
         };
-        let comps = self
-            .records
-            .iter()
-            .map(|r| {
-                let score = match r.answer {
+        let mut comps = vec![];
+        for r in &self.records {
+            if let Some(answer) = r.answer {
+                let score = match answer {
                     Answer::PreferA => 1.0,
                     Answer::PreferB => 0.0,
                     Answer::NoPreference | Answer::NoDifference => 0.5,
                 };
-                (node(r.trial.a, r.song), node(r.trial.b, r.song), score)
-            })
-            .collect();
+                comps.push((node(r.trial.a, r.song), node(r.trial.b, r.song), score, 1.0));
+                continue;
+            }
+            let Some(ranks) = &r.ranks else { continue };
+            let items = r.trial.items();
+            let cands: Vec<(CandidateId, u8)> = items
+                .iter()
+                .zip(ranks)
+                .filter_map(|(it, &rk)| match it {
+                    Item::Candidate(c) => Some((*c, rk)),
+                    Item::Anchor => None,
+                })
+                .collect();
+            let k = cands.len();
+            if k < 2 {
+                continue;
+            }
+            // A ranking of k is broken into all k(k-1)/2 pairs. They come from one
+            // listening, so together they carry about k-1 comparisons' worth: weight 2/k.
+            let mut w = 2.0 / k as f64;
+            if let Some(pos) = r.trial.anchor
+                && !cands.iter().all(|&(_, rk)| rk < ranks[pos])
+            {
+                w *= LAPSE_WEIGHT;
+            }
+            for i in 0..k {
+                for j in i + 1..k {
+                    let score = match cands[i].1.cmp(&cands[j].1) {
+                        std::cmp::Ordering::Less => 1.0,
+                        std::cmp::Ordering::Greater => 0.0,
+                        _ => 0.5,
+                    };
+                    comps.push((node(cands[i].0, r.song), node(cands[j].0, r.song), score, w));
+                }
+            }
+        }
         (nodes, comps)
     }
 
@@ -767,7 +995,10 @@ impl Session {
     fn meetings(&self, a: CandidateId, b: CandidateId) -> usize {
         self.records
             .iter()
-            .filter(|r| (r.trial.a, r.trial.b) == (a, b) || (r.trial.a, r.trial.b) == (b, a))
+            .filter(|r| {
+                let c = r.trial.candidates();
+                c.contains(&a) && c.contains(&b)
+            })
             .count()
     }
 
@@ -776,26 +1007,45 @@ impl Session {
         self.next_trial_id
     }
 
-    /// Every `consistency_every` trials, repeat a recent clear preference with A and B
-    /// swapped.
+    /// Every `consistency_every` trials, repeat a recent clear preference as an A/B trial
+    /// (the two in swapped order; from a ranking, its best and worst).
     fn consistency_check(&mut self) -> Option<Trial> {
         if self.trials_since_check < self.config.consistency_every {
             return None;
         }
         let lo = self.records.len().saturating_sub(40);
-        let eligible: Vec<usize> = (lo..self.records.len())
-            .filter(|&i| {
+        let eligible: Vec<(usize, CandidateId, CandidateId)> = (lo..self.records.len())
+            .filter_map(|i| {
                 let r = &self.records[i];
-                r.trial.check_of.is_none() && r.answer.favours_a().is_some() && r.song == self.current_song
+                if r.trial.check_of.is_some() || r.song != self.current_song {
+                    return None;
+                }
+                if r.answer.and_then(Answer::favours_a).is_some() {
+                    return Some((i, r.trial.b, r.trial.a));
+                }
+                let ranks = r.ranks.as_ref()?;
+                let cands: Vec<(CandidateId, u8)> = r
+                    .trial
+                    .items()
+                    .iter()
+                    .zip(ranks)
+                    .filter_map(|(it, &rk)| match it {
+                        Item::Candidate(c) => Some((*c, rk)),
+                        Item::Anchor => None,
+                    })
+                    .collect();
+                let best = cands.iter().min_by_key(|c| c.1)?;
+                let worst = cands.iter().max_by_key(|c| c.1)?;
+                (best.1 < worst.1).then_some((i, worst.0, best.0))
             })
             .collect();
         if eligible.is_empty() {
             return None;
         }
-        let i = eligible[self.rng.random_range(0..eligible.len())];
-        let orig = self.records[i].trial;
+        let (i, a, b) = eligible[self.rng.random_range(0..eligible.len())];
         self.trials_since_check = 0;
-        Some(Trial { id: self.next_id(), a: orig.b, b: orig.a, check_of: Some(i) })
+        let (a, b) = if self.records[i].answer.is_some() || self.rng.random_bool(0.5) { (a, b) } else { (b, a) };
+        Some(Trial::pair(self.next_id(), a, b, Some(i)))
     }
 
     fn make_trial(&mut self) -> Trial {
@@ -828,7 +1078,7 @@ impl Session {
         let best = leaders[0].id;
         if parent != best && self.meetings(best, parent) < 4 && self.rng.random_bool(0.5) {
             let (a, b) = if self.rng.random_bool(0.5) { (best, parent) } else { (parent, best) };
-            return Trial { id: self.next_id(), a, b, check_of: None };
+            return Trial::pair(self.next_id(), a, b, None);
         }
 
         let mut pool: Vec<Genome> = vec![];
@@ -874,7 +1124,8 @@ impl Session {
         // When developing another profile, stay clearly away from the best one, or the
         // model's pull toward what it already knows is good merges them again.
         let avoid = develop_other.then(|| self.candidates[leaders[0].id].curve.clone());
-        let mut best: Option<(f64, Genome)> = None;
+        // Qualifying candidates: (score, genome, curve).
+        let mut ok: Vec<(f64, Genome, Vec<f64>)> = vec![];
         let mut fallback: Option<(f64, Genome)> = None;
         // (score, kernel row, kernel with the parent) of each scored candidate, for the
         // early-stopping estimate below.
@@ -903,17 +1154,53 @@ impl Session {
                 }
                 None => self.rng.random::<f64>(),
             };
-            if best.as_ref().is_none_or(|b| score > b.0) {
-                best = Some((score, g));
-            }
+            ok.push((score, g, c));
         }
         if !develop_other {
             self.update_quiet(parent, scored);
         }
-        let Some((_, genome)) = best.or(fallback) else {
-            return self.make_trial_for_best();
-        };
-        self.trial_with(parent, genome)
+        // Ranking trials: the most promising challengers that also differ audibly from
+        // each other; sometimes one is replaced by the hidden anchor.
+        let slots = self.config.items.clamp(2, MAX_ITEMS);
+        let anchor = (slots > 2 && self.rng.random_bool(self.config.anchor_share.clamp(0.0, 1.0)))
+            .then(|| self.rng.random_range(0..slots));
+        let wanted = slots - 1 - anchor.is_some() as usize;
+        ok.sort_by(|x, y| y.0.total_cmp(&x.0));
+        let mut picked: Vec<(Genome, Vec<f64>)> = vec![];
+        for (_, g, c) in ok {
+            if picked.len() >= wanted {
+                break;
+            }
+            if picked.iter().all(|(_, pc)| perceptual_distance(pc, &c) >= min_distance) {
+                picked.push((g, c));
+            }
+        }
+        if picked.is_empty() {
+            let Some((_, genome)) = fallback else {
+                return self.make_trial_for_best();
+            };
+            return self.trial_with(parent, genome);
+        }
+        if picked.len() == 1 && anchor.is_none() {
+            return self.trial_with(parent, picked.pop().unwrap().0);
+        }
+        let mut ids = vec![parent];
+        ids.extend(picked.into_iter().map(|(g, _)| self.add_candidate(g)));
+        // Random display order.
+        for i in (1..ids.len()).rev() {
+            let j = self.rng.random_range(0..=i);
+            ids.swap(i, j);
+        }
+        let anchor = anchor.map(|p| p.min(ids.len()));
+        Trial {
+            id: self.next_id(),
+            a: ids[0],
+            b: ids[1],
+            c: ids.get(2).copied(),
+            d: ids.get(3).copied(),
+            anchor,
+            check_of: None,
+        }
     }
 
     /// Early stopping bookkeeping: the chance that the most promising candidates (by
@@ -946,7 +1233,7 @@ impl Session {
     fn trial_with(&mut self, parent: CandidateId, genome: Genome) -> Trial {
         let child = self.add_candidate(genome);
         let (a, b) = if self.rng.random_bool(0.5) { (parent, child) } else { (child, parent) };
-        Trial { id: self.next_id(), a, b, check_of: None }
+        Trial::pair(self.next_id(), a, b, None)
     }
 }
 
@@ -988,6 +1275,44 @@ mod tests {
             }
         }
         // Consistent answers on both songs still point the shared preference at the target.
+        let best = back.leaders()[0].id;
+        assert!(perceptual_distance(&back.candidate(best).curve, &target) < perceptual_distance(&Genome::flat(0).curve(), &target));
+    }
+
+    #[test]
+    fn ranking_trials_record_rank_and_check() {
+        let target = crate::curve::response_curve(&[Filter::new(FilterKind::HighShelf, 6000.0, 3.0, 0.71)]);
+        let config = Config { length: Length::Short, items: 4, anchor_share: 0.5, ..Config::default() };
+        let mut s = Session::new(config, Some(5));
+        let (mut rankings, mut checks) = (0, 0);
+        for _ in 0..40 {
+            let t = s.current_trial();
+            let items = t.items();
+            assert!((2..=MAX_ITEMS).contains(&items.len()));
+            // Rank by distance to the target; the anchor always last.
+            let score = |it: &Item| match it {
+                Item::Candidate(c) => perceptual_distance(&s.candidate(*c).curve, &target),
+                Item::Anchor => f64::INFINITY,
+            };
+            let mut order: Vec<usize> = (0..items.len()).collect();
+            order.sort_by(|&a, &b| score(&items[a]).total_cmp(&score(&items[b])));
+            let mut ranks = vec![0u8; items.len()];
+            for (place, &i) in order.iter().enumerate() {
+                ranks[i] = place as u8;
+            }
+            if items.len() > 2 {
+                rankings += 1;
+            }
+            checks += t.check_of.is_some() as usize;
+            s.rank(&ranks, false, None);
+        }
+        let p = s.progress();
+        assert!(rankings > 20, "{rankings} rankings");
+        assert!(checks > 0);
+        assert!(p.anchors.1 > 0 && p.anchors.0 == p.anchors.1, "{:?}", p.anchors);
+        assert_eq!(p.consistency.0, p.consistency.1, "{:?}", p.consistency);
+        let back = Session::from_json(&s.to_json().unwrap()).unwrap();
+        assert_eq!(back.records().len(), 40);
         let best = back.leaders()[0].id;
         assert!(perceptual_distance(&back.candidate(best).curve, &target) < perceptual_distance(&Genome::flat(0).curve(), &target));
     }

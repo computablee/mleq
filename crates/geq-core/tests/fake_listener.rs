@@ -8,7 +8,7 @@
 
 use geq_core::curve::{perceptual_distance, response_curve};
 use geq_core::dsp::{Filter, FilterKind::*};
-use geq_core::search::{Answer, Config, Length, Session};
+use geq_core::search::{Answer, Config, Item, Length, Session};
 use geq_core::rng::{normal, Rng};
 use rand::{RngExt, SeedableRng};
 
@@ -27,6 +27,9 @@ struct FakeListener {
     /// zero over the songs, so the ideals are still what's best across all of them.
     song_shifts: Vec<Vec<f64>>,
     song: usize,
+    /// Judgement noise in a ranking, relative to an A/B comparison (1 = each pair in a
+    /// ranking is judged as reliably as an A/B pair; more = ranking several is harder).
+    rank_noise: f64,
     rng: Rng,
 }
 
@@ -40,6 +43,7 @@ impl FakeListener {
             l1: false,
             song_shifts: vec![],
             song: 0,
+            rank_noise: 1.0,
             rng: Rng::seed_from_u64(seed ^ 0x5eed),
         }
     }
@@ -104,6 +108,41 @@ impl FakeListener {
     }
 }
 
+impl FakeListener {
+    /// Rank several curves (0 = best; equal = tie), or say they all sound the same. Each
+    /// gets one noisy utility, with noise scaled so a pair's difference is as noisy as
+    /// in an A/B answer (times `rank_noise`). Neighbours closer than the indifference
+    /// band, or not heard apart, tie.
+    fn rank(&mut self, curves: &[Vec<f64>]) -> (Vec<u8>, bool) {
+        let k = curves.len();
+        let mut heard = vec![vec![true; k]; k];
+        for i in 0..k {
+            for j in i + 1..k {
+                let h = perceptual_distance(&curves[i], &curves[j]) * (1.0 + 0.15 * normal(&mut self.rng)) >= self.jnd;
+                heard[i][j] = h;
+                heard[j][i] = h;
+            }
+        }
+        if (0..k).all(|i| (i + 1..k).all(|j| !heard[i][j])) {
+            return (vec![0; k], true);
+        }
+        let sd = self.noise / std::f64::consts::SQRT_2 * self.rank_noise;
+        let u: Vec<f64> = curves.iter().map(|c| self.utility_now(c) + sd * normal(&mut self.rng)).collect();
+        let mut order: Vec<usize> = (0..k).collect();
+        order.sort_by(|&a, &b| u[b].total_cmp(&u[a]));
+        let mut ranks = vec![0u8; k];
+        let mut r = 0u8;
+        for t in 1..k {
+            let (prev, cur) = (order[t - 1], order[t]);
+            if u[prev] - u[cur] >= self.indifference && heard[prev][cur] {
+                r += 1;
+            }
+            ranks[cur] = r;
+        }
+        (ranks, false)
+    }
+}
+
 /// Answer `n` trials (the session advances stages by itself, per its `Length`). A
 /// listener with several songs switches to another one when the session suggests it.
 fn run(session: &mut Session, listener: &mut FakeListener, n: usize) {
@@ -114,6 +153,19 @@ fn run(session: &mut Session, listener: &mut FakeListener, n: usize) {
             session.set_song(Some(&format!("song {}", listener.song)));
         }
         let t = session.current_trial();
+        if !t.is_pair() || t.anchor.is_some() {
+            let curves: Vec<Vec<f64>> = t
+                .items()
+                .iter()
+                .map(|it| match it {
+                    Item::Candidate(c) => session.candidate(*c).curve.clone(),
+                    Item::Anchor => response_curve(&session.anchor_filters(&t)),
+                })
+                .collect();
+            let (ranks, same) = listener.rank(&curves);
+            session.rank(&ranks, same, None);
+            continue;
+        }
         let (a, b) = (
             session.candidate(t.a).curve.clone(),
             session.candidate(t.b).curve.clone(),
@@ -222,8 +274,8 @@ fn learns_a_coarse_listeners_hearing_threshold() {
     let p = s.progress();
     println!("{p:?}");
     assert!(p.jnd_db > start * 2.0, "JND estimate stayed at {}", p.jnd_db);
-    let no_diff = s.records().iter().filter(|r| r.answer == Answer::NoDifference).count();
-    let late = s.records()[20..].iter().filter(|r| r.answer == Answer::NoDifference).count();
+    let no_diff = s.records().iter().filter(|r| r.answer == Some(Answer::NoDifference)).count();
+    let late = s.records()[20..].iter().filter(|r| r.answer == Some(Answer::NoDifference)).count();
     println!("no-difference answers: {no_diff} total, {late} in the last 20");
     assert!(late * 2 <= no_diff.max(1), "inaudible comparisons didn't become rarer");
 }
@@ -519,6 +571,78 @@ fn benchmark_songs() {
                 line.join(" "),
                 effect / seeds as f64
             );
+        }
+    }
+}
+
+/// Not a pass/fail test: ranking trials (the best plus challengers, ranked) against A/B,
+/// by how close the best gets after the planned trials, with the number of trials
+/// scaled down. `GEQ_RANK=items,anchor_share,scale[;...]` lists the variants (default:
+/// A/B, and 4-EQ rankings at full, half and a third of the trials);
+/// `GEQ_RANK_NOISE` makes ranking noisier than A/B (e.g. 1.5);
+/// `GEQ_LISTENER=typical|sharp`; `GEQ_LENGTHS=short|medium|both`.
+#[test]
+#[ignore]
+fn benchmark_ranking() {
+    let env = |k: &str| std::env::var(k).ok();
+    let seeds: u64 = env("GEQ_SEEDS").and_then(|v| v.parse().ok()).unwrap_or(8);
+    let rank_noise: f64 = env("GEQ_RANK_NOISE").and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let variants: Vec<(usize, f64, f64)> = env("GEQ_RANK")
+        .unwrap_or("2,0,1;4,0.25,1;4,0.25,0.5;4,0.25,0.35".into())
+        .split(';')
+        .map(|v| {
+            let p: Vec<f64> = v.split(',').map(|x| x.parse().unwrap()).collect();
+            (p[0] as usize, p[1], p[2])
+        })
+        .collect();
+    let lengths: Vec<Length> = match env("GEQ_LENGTHS").as_deref() {
+        Some("short") => vec![Length::Short],
+        Some("medium") => vec![Length::Medium],
+        _ => vec![Length::Short, Length::Medium],
+    };
+    let sharp = env("GEQ_LISTENER").as_deref() == Some("sharp");
+    for (ideal_name, ideal) in [("bassy_dip", bassy_dip()), ("bright", bright())] {
+        for &length in &lengths {
+            for &(items, anchor_share, scale) in &variants {
+                let mut finals = vec![];
+                let mut trials = 0;
+                let mut anchors = (0, 0);
+                for seed in 0..seeds {
+                    let mut listener = FakeListener::new(&[&ideal], seed);
+                    listener.rank_noise = rank_noise;
+                    listener.l1 = env("GEQ_L1").is_some_and(|v| v == "1");
+                    if sharp {
+                        (listener.jnd, listener.noise, listener.indifference) = (0.15, 0.08, 0.04);
+                    }
+                    let config = Config {
+                        length,
+                        items,
+                        anchor_share,
+                        budget_scale: scale,
+                        early_stop: false,
+                        initial_jnd_db: listener.jnd.min(0.35),
+                        ..Config::default()
+                    };
+                    let mut s = Session::new(config, Some(seed));
+                    let total = s.planned_total().unwrap();
+                    trials = total;
+                    run(&mut s, &mut listener, total);
+                    let flat = -listener.utility(&response_curve(&[]));
+                    finals.push(-listener.utility(&s.candidate(s.leaders()[0].id).curve) / flat);
+                    let a = s.progress().anchors;
+                    anchors = (anchors.0 + a.0, anchors.1 + a.1);
+                }
+                let mean = finals.iter().sum::<f64>() / finals.len() as f64;
+                println!(
+                    "{ideal_name:9} {} {:6} {} EQs/trial, anchor {:.2}: {trials:3} trials -> {mean:.2}  (anchors ranked last {}/{})",
+                    if sharp { "sharp  " } else { "typical" },
+                    format!("{length:?}"),
+                    items,
+                    anchor_share,
+                    anchors.0,
+                    anchors.1
+                );
+            }
         }
     }
 }

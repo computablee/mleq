@@ -14,9 +14,10 @@
 
 const NOISE_SCALE: f64 = std::f64::consts::SQRT_2;
 
-/// One answer: candidates `a` and `b`, and the score for `a` (1 = preferred, 0.5 = tie,
-/// 0 = `b` preferred).
-pub type Comparison = (usize, usize, f64);
+/// One comparison: candidates `a` and `b`, the score for `a` (1 = preferred, 0.5 = tie,
+/// 0 = `b` preferred), and a weight (1 for an A/B answer; less for each of the pairs a
+/// ranking is broken into, since they share the same listening).
+pub type Comparison = (usize, usize, f64, f64);
 
 pub(crate) fn k_of(d: f64, sf: f64, ell: f64) -> f64 {
     sf * sf * (-d * d / (2.0 * ell * ell)).exp()
@@ -178,9 +179,9 @@ fn erfc(x: f64) -> f64 {
 fn log_lik(f: &[f64], comps: &[Comparison]) -> f64 {
     comps
         .iter()
-        .map(|&(i, j, y)| {
+        .map(|&(i, j, y, wt)| {
             let z = (f[i] - f[j]) / NOISE_SCALE;
-            y * log_phi_and_ratio(z).0 + (1.0 - y) * log_phi_and_ratio(-z).0
+            wt * (y * log_phi_and_ratio(z).0 + (1.0 - y) * log_phi_and_ratio(-z).0)
         })
         .sum()
 }
@@ -190,12 +191,12 @@ fn log_lik(f: &[f64], comps: &[Comparison]) -> f64 {
 fn grad_hess(f: &[f64], comps: &[Comparison]) -> (Vec<f64>, Vec<(usize, usize, f64)>) {
     let mut g = vec![0.0; f.len()];
     let mut w = Vec::with_capacity(comps.len());
-    for &(i, j, y) in comps {
+    for &(i, j, y, wt) in comps {
         let z = (f[i] - f[j]) / NOISE_SCALE;
         let (_, rp) = log_phi_and_ratio(z);
         let (_, rm) = log_phi_and_ratio(-z);
-        let d1 = y * rp - (1.0 - y) * rm;
-        let d2 = -y * rp * (z + rp) - (1.0 - y) * rm * (-z + rm);
+        let d1 = wt * (y * rp - (1.0 - y) * rm);
+        let d2 = wt * (-y * rp * (z + rp) - (1.0 - y) * rm * (-z + rm));
         g[i] += d1 / NOISE_SCALE;
         g[j] -= d1 / NOISE_SCALE;
         w.push((i, j, -d2 / (NOISE_SCALE * NOISE_SCALE)));
@@ -335,12 +336,12 @@ mod tests {
         let n = 4;
         let dist: Vec<Vec<f64>> = (0..n).map(|i| (0..n).map(|j| if i == j { 0.0 } else { 10.0 }).collect()).collect();
         let k = kernel(&dist, n, 4.0, 1.0);
-        let win = |a, b| (a, b, 1.0);
+        let win = |a, b| (a, b, 1.0, 1.0);
         let comps = [win(1, 0), win(2, 1), win(3, 2), win(1, 0), win(2, 1), win(3, 2)];
         let fit = Fit::new(&k, n, &comps, None).unwrap();
         assert!(fit.f[0] < fit.f[1] && fit.f[1] < fit.f[2] && fit.f[2] < fit.f[3], "{:?}", fit.f);
         // A tie pulls two latents together.
-        let tie = Fit::new(&k, n, &[(0, 1, 0.5), (0, 1, 0.5), win(2, 3)], None).unwrap();
+        let tie = Fit::new(&k, n, &[(0, 1, 0.5, 1.0), (0, 1, 0.5, 1.0), win(2, 3)], None).unwrap();
         assert!((tie.f[0] - tie.f[1]).abs() < 1e-6);
         // Uncertainty is lower at a heard candidate than far away.
         let near: Vec<f64> = (0..n).map(|i| k_of(dist[3][i], 4.0, 1.0)).collect();
