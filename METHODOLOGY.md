@@ -198,7 +198,7 @@ $$g(\mathbf{x}, r) = f(\mathbf{x}) + h_r(\mathbf{x}),$$
 
 with independent zero-mean Gaussian processes for $f$ and for each $h_r$:
 
-$$\operatorname{cov}(f(\mathbf{x}), f(\mathbf{x}')) = k(\mathbf{x},\mathbf{x}') = \sigma_f^2 \exp\!\left(-\frac{d(\mathbf{x},\mathbf{x}')^2}{2\ell^2}\right), \qquad \operatorname{cov}(h_r(\mathbf{x}), h_r(\mathbf{x}')) = \rho^2 k(\mathbf{x},\mathbf{x}').$$
+$$\mathrm{cov}(f(\mathbf{x}), f(\mathbf{x}')) = k(\mathbf{x},\mathbf{x}') = \sigma_f^2 \exp\!\left(-\frac{d(\mathbf{x},\mathbf{x}')^2}{2\ell^2}\right), \qquad \mathrm{cov}(h_r(\mathbf{x}), h_r(\mathbf{x}')) = \rho^2 k(\mathbf{x},\mathbf{x}').$$
 
 The fitted latent variables are the *nodes*: one per (candidate, recording) pair occurring in the data. When $\rho = 0$, or per-song modelling is off, the recording is dropped and there is one node per candidate. The prior covariance between nodes $(i, r)$ and $(j, r')$ is
 
@@ -222,8 +222,8 @@ With $K = LL^\top$ (Cholesky), the posterior mode $\hat g$ maximizes $\psi(g) = 
 
 1. Compute the gradient $\nabla$ and $W$. Terms with $w_{ij} \le 0$ are excluded from $M$.
 2. Form $M = I + L^\top W L$ and its Cholesky factor $R$.
-3. The full-step target is $g^* = L M^{-1} L^\top (W g + \nabla)$.
-4. Try $g + t(g^* - g)$ with $t = 1, \tfrac12, \tfrac14, \ldots$ (at most 20 halvings), and accept the first step with $\psi$ not lower than before (tolerance $10^{-12}$).
+3. The full-step target is $g^{\ast} = L M^{-1} L^\top (W g + \nabla)$.
+4. Try $g + t(g^{\ast} - g)$ with $t = 1, \tfrac12, \tfrac14, \ldots$ (at most 20 halvings), and accept the first step with $\psi$ not lower than before (tolerance $10^{-12}$).
 5. Stop when no step is accepted, the maximum absolute change is $\le 10^{-7}$, or after 50 iterations.
 
 The start is $g = 0$, or a warm start (§5.4).
@@ -232,11 +232,11 @@ The start is $g = 0$, or a warm start (§5.4).
 
 $$\log Z \approx \log p(y\mid\hat g) - \tfrac12 \hat g^\top K^{-1}\hat g - \sum_i \log R_{ii}.$$
 
-**Prediction** for a point with kernel vector $k_*$ against the nodes and prior variance $k_{**}$: with $\alpha = K^{-1}\hat g$, $v = L^{-1}k_*$ and $u = R^{-1}v$,
+**Prediction** for a point with kernel vector $k_{\ast}$ against the nodes and prior variance $k_{\ast\ast}$: with $\alpha = K^{-1}\hat g$, $v = L^{-1}k_{\ast}$ and $u = R^{-1}v$,
 
-$$\mu_* = k_*^\top\alpha, \qquad \sigma_*^2 = k_{**} - v^\top v + u^\top u.$$
+$$\mu_{\ast} = k_{\ast}^\top\alpha, \qquad \sigma_{\ast}^2 = k_{\ast\ast} - v^\top v + u^\top u.$$
 
-The posterior covariance between two points is $k_{xy} - v_x^\top v_y + u_x^\top u_y$, and the standard deviation of a difference is $\sqrt{\max(\sigma_x^2 + \sigma_y^2 - 2\,\mathrm{cov},\ 10^{-12})}$. For candidates, $k_{**} = \sigma_f^2$.
+The posterior covariance between two points is $k_{xy} - v_x^\top v_y + u_x^\top u_y$, and the standard deviation of a difference is $\sqrt{\max(\sigma_x^2 + \sigma_y^2 - 2\,\mathrm{cov},\ 10^{-12})}$. For candidates, $k_{\ast\ast} = \sigma_f^2$.
 
 ### 5.4 Refitting and hyperparameters
 
@@ -340,7 +340,7 @@ The session advances to the next stage, if its length includes one, when the sta
 
 At each regular trial that is not developing another profile, take the 10 highest-scoring pool members (§7.4). For each challenger $c$, compute the posterior probability that it beats the parent $b$ by a margin $\delta = 0.25$:
 
-$$p_c = \Phi\!\left(\frac{\mu_c - \mu_b - \delta}{\operatorname{sd}(f_c - f_b)}\right).$$
+$$p_c = \Phi\!\left(\frac{\mu_c - \mu_b - \delta}{\mathrm{sd}(f_c - f_b)}\right).$$
 
 If $\max_c p_c < 0.1$, a *quiet* counter is incremented; otherwise it is reset. It is also reset at each stage change. A stage has converged when it has at least 20 answers and at least 15 consecutive quiet trials. Convergence of the last stage marks the session as converged; the session may still continue.
 
@@ -348,7 +348,7 @@ If $\max_c p_c < 0.1$, a *quiet* counter is incremented; otherwise it is reset. 
 
 Candidates are sorted by $\mu$. The best is the first profile. Each following candidate $i$ is examined in order:
 
-- The examination stops at the first candidate with $\mu_{best} - \mu_i > \max(\operatorname{sd}(f_{best} - f_i),\ 1.0)$.
+- The examination stops at the first candidate with $\mu_{best} - \mu_i > \max(\mathrm{sd}(f_{best} - f_i),\ 1.0)$.
 - A candidate is accepted if its distance to every accepted profile is $\ge 1.2$ dB.
 - At most 3 profiles are accepted.
 
