@@ -202,6 +202,16 @@ fn bassy_dip() -> Vec<Filter> {
     ]
 }
 
+/// Like headphones far too bright and thin for the listener: wants more than the
+/// stage-1 ranges allow (bass shelf ±6, presence ±5 dB).
+fn dark_strong() -> Vec<Filter> {
+    vec![
+        Filter::new(LowShelf, 105.0, 8.5, 0.71),
+        Filter::new(Peak, 3000.0, -7.0, 0.8),
+        Filter::new(HighShelf, 6000.0, -3.0, 0.71),
+    ]
+}
+
 fn bright() -> Vec<Filter> {
     vec![
         Filter::new(LowShelf, 105.0, -1.5, 0.71),
@@ -614,13 +624,19 @@ fn benchmark_ranking() {
         _ => vec![Length::Short, Length::Medium],
     };
     let sharp = env("GEQ_LISTENER").as_deref() == Some("sharp");
-    for (ideal_name, ideal) in [("bassy_dip", bassy_dip()), ("bright", bright())] {
+    let wanted = env("GEQ_IDEALS").unwrap_or("bassy_dip,bright".into());
+    let ideals: Vec<(&str, Vec<Filter>)> = [("bassy_dip", bassy_dip()), ("bright", bright()), ("dark_strong", dark_strong())]
+        .into_iter()
+        .filter(|(n, _)| wanted.split(',').any(|w| w == *n))
+        .collect();
+    for (ideal_name, ideal) in ideals {
         for &length in &lengths {
             for &(items, anchor_share, scale) in &variants {
                 let mut finals = vec![];
                 let mut trials = 0;
                 let mut anchors = (0, 0);
                 let mut lapses = vec![];
+                let mut jnds = vec![];
                 for seed in 0..seeds {
                     let mut listener = FakeListener::new(&[&ideal], seed);
                     listener.rank_noise = rank_noise;
@@ -628,6 +644,9 @@ fn benchmark_ranking() {
                     listener.lapse = env("GEQ_LAPSE").and_then(|v| v.parse().ok()).unwrap_or(0.0);
                     if sharp {
                         (listener.jnd, listener.noise, listener.indifference) = (0.15, 0.08, 0.04);
+                    }
+                    if let Some(j) = env("GEQ_JND").and_then(|v| v.parse().ok()) {
+                        listener.jnd = j;
                     }
                     let config = Config {
                         length,
@@ -652,16 +671,18 @@ fn benchmark_ranking() {
                     let a = s.progress().anchors;
                     anchors = (anchors.0 + a.0, anchors.1 + a.1);
                     lapses.push(s.lapse());
+                    jnds.push(s.progress().jnd_db);
                 }
                 let mean = finals.iter().sum::<f64>() / finals.len() as f64;
                 println!(
-                    "{ideal_name:9} {} {:6} {} EQs/trial, anchor {:.2}: {trials:3} trials -> {mean:.2}  (anchors ranked last {}/{}, model lapse {:.3})",
+                    "{ideal_name:9} {} {:6} {} EQs/trial, anchor {:.2}: {trials:3} trials -> {mean:.2}  (anchors ranked last {}/{}, threshold {:.2}, model lapse {:.3})",
                     if sharp { "sharp  " } else { "typical" },
                     format!("{length:?}"),
                     items,
                     anchor_share,
                     anchors.0,
                     anchors.1,
+                    jnds.iter().sum::<f64>() / jnds.len() as f64,
                     lapses.iter().sum::<f64>() / lapses.len() as f64
                 );
             }

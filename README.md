@@ -95,8 +95,9 @@ and windowing system.
    it becomes fatiguing over an evening.
 
    **Take a break when asked.** After 20 minutes of listening the app suggests a
-   break at least as long (ears tire, and judgements drift with them). Progress is
-   saved, so you can also stop and resume later.
+   break at least as long (ears tire, and judgements drift with them); **Take a break**
+   starts one at any time, pausing playback and timing the rest. Progress is saved, so
+   you can also stop and resume later.
 
    **Switch songs when asked** (every 12 A/B answers or 6 rankings). Every recording has its own tonal
    quirks (it was mixed on different speakers and headphones), so what sounds best
@@ -132,10 +133,17 @@ useful as possible:
   2005), with hyperparameters chosen by evidence.
 - **A is the best EQ so far; B is the most promising untried one:** the highest
   predicted preference plus 2× its uncertainty, among variations of A and of other good
-  candidates and some broader samples. B always differs from A by more than your
-  hearing threshold.
-- **"Can't hear a difference"** is a tie and teaches the app your hearing threshold
-  (JND).
+  candidates and some broader samples. B always differs from A by at least the
+  smallest step (below).
+- **"Can't hear a difference"** (A/B) and **"They all sound the same"** (ranking) are
+  ties, and they raise the app's difference threshold. EQs shown together always differ
+  by at least 1.2× that threshold, the *smallest step* in the stats line. It starts at
+  0.35 dB (a 0.42 dB step) and in practice only rises: telling two EQs apart would lower
+  it only for a pair closer than the threshold, which is never shown. So it's a lower
+  limit on step size, not a measurement of your hearing. Two alternatives were tried in
+  simulation and rejected: letting ties in a ranking raise it too (it ran to its 2 dB
+  limit, for sharp listeners as well) and keeping ranked EQs at least 0.8–1.2 dB apart
+  (fine-tuning near the best needs small steps).
 - **"No preference"** is a genuine tie. EQs that sound clearly different but are rated
   about as good as the best are offered as separate profiles at the end (up to three).
   In stage 1, about 30% of comparisons go to finding and developing such an
@@ -183,6 +191,11 @@ The search space grows in stages, so early comparisons only decide broad questio
 | 2. Bands | + warmth, midrange, harshness and sibilance peaks (level, nearby frequency) | – | 100 | 90 |
 | 3. Refinement | Frequencies and Qs unlocked; up to 3 narrow peaks can be added or removed | – | – | 100 |
 
+Stage-1 levels reach ±9 dB for the shelves and ±7.5 dB for the presence peak: on
+headphones far from your taste (say, much too bright and thin), narrower limits (±6 /
+±5 dB) left the result pinned at the edge in simulation, and the wider ones cost nothing
+for listeners who need less. Saved sessions pick up range changes when loaded.
+
 A new stage starts with its new filters at 0 dB, so every EQ heard so far sounds the
 same and the model carries over unchanged. Later stages keep re-adjusting earlier
 filters too, so e.g. the bass level found first stays open to revision. Parameter
@@ -216,27 +229,29 @@ it can't be predicted (BS.1116 § 2), replacing one challenger. A trial where it
 ranked last counts at half weight. Answers are never discarded for disagreeing with
 the rest (BS.1116 § 3.2.2).
 
-Against the simulated listener (8 runs each; quality is the remaining audible error,
-lower is better):
+Against the simulated listener (24 runs each; quality is the remaining audible error,
+lower is better), ranking sessions with half the trials against full A/B sessions:
 
-| Ideal / listener / length | A/B, all trials | Ranking, 35% | Ranking, 50% | Ranking, 100% |
-|---|---|---|---|---|
-| Bassy, typical, Short | 0.34 | 0.35 | 0.35 | 0.32 |
-| Bassy, typical, Medium | 0.24 | 0.26 | 0.22 | 0.16 |
-| Bright, typical, Short | 0.16 | 0.16 | 0.13 | 0.11 |
-| Bright, typical, Medium | 0.14 | 0.12 | 0.11 | 0.10 |
-| Bassy, sharp, Short | 0.31 | 0.32 | 0.31 | 0.30 |
-| Bassy, sharp, Medium | 0.15 | 0.14 | 0.11 | 0.09 |
-| Bright, sharp, Short | 0.09 | 0.08 | 0.08 | 0.07 |
-| Bright, sharp, Medium | 0.08 | 0.08 | 0.06 | 0.06 |
+| Ideal / listener / length | A/B, all trials | Ranking, 50% | Ranking, 50%, 1.5× noisier |
+|---|---|---|---|
+| Bassy, typical, Short | 0.34 | 0.34 | 0.35 |
+| Bassy, typical, Medium | 0.25 | 0.21 | 0.29 |
+| Bright, typical, Short | 0.14 | 0.12 | 0.13 |
+| Bright, typical, Medium | 0.15 | 0.11 | 0.17 |
+| Bassy, sharp, Short | 0.32 | 0.31 | |
+| Bassy, sharp, Medium | 0.15 | 0.11 | |
+| Bright, sharp, Short | 0.08 | 0.08 | |
+| Bright, sharp, Medium | 0.07 | 0.07 | |
 
-So a third of the trials as rankings matches A/B, and half beats it; ranking sessions
-use half. The simulation assumes judging one of four is as reliable as judging one of
-two. If it's 1.5× as noisy, rankings at 50% still match A/B (Medium 0.25 vs 0.24 bassy,
-0.17 vs 0.14 bright); at 35% they fall behind (0.39). At 2× noise ranking loses. A
-ranking also takes longer than an A/B answer (four to hear, not two); the listening
-time recorded with each answer will tell how much, and so whether half the trials
-really is less time. 3 EQs per trial did worse than 4 at the same number of trials.
+So half the trials as rankings is as good as A/B or better (in an 8-run sweep, a third
+of the trials roughly matched A/B, and the full count was better still). The
+simulation assumes judging one of four is as reliable as judging one of two: if it's
+1.5× as noisy (last column), rankings at 50% fall slightly behind on Medium; at 2× they
+lose clearly. A ranking also takes longer than an A/B answer (four to hear, not two);
+the listening time recorded with each answer will tell how much, and so whether half
+the trials really is less time. The hidden anchor costs nothing measurable (without
+it: 0.34, 0.19, 0.12, 0.12 for the typical rows). 3 EQs per trial did worse than 4 at
+the same number of trials.
 
 ### BS.1116 and BS.1534
 

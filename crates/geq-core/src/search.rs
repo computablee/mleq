@@ -460,12 +460,17 @@ impl Session {
         let mut s: Session = serde_json::from_str(json)?;
         let n = s.candidates.len();
         for c in &mut s.candidates {
+            // Re-derive parameter ranges from the current templates (values unchanged), so
+            // a saved session gets range changes made since it was started.
+            c.genome = c.genome.extend_to_stage(s.stage);
             c.curve = c.genome.curve();
         }
         s.dist = (0..n)
             .map(|i| (0..n).map(|j| perceptual_distance(&s.candidates[i].curve, &s.candidates[j].curve)).collect())
             .collect();
-        s.refit();
+        // Refit at the saved hyperparameters, re-choosing them only where the live session
+        // would have (so a reload reproduces the session as it was).
+        s.refit_with(false);
         Ok(s)
     }
 
@@ -514,6 +519,12 @@ impl Session {
         }
     }
 
+    /// The model's current scales: preference scale σf, length scale ℓ (dB) and the
+    /// per-song ratio ρ (for analysis).
+    pub fn model_scales(&self) -> (f64, f64, f64) {
+        (self.sigma_f, self.ell, self.song_ratio)
+    }
+
     pub fn rating_sd(&self, id: CandidateId) -> f64 {
         self.var.get(id).map(|v| v.max(0.0).sqrt()).unwrap_or(self.sigma_f)
     }
@@ -542,9 +553,12 @@ impl Session {
             converged: self.stage + 1 >= stage_count && self.stage_converged(),
             songs: self.songs_used(),
             answers_on_song: self.answers_on_song,
+            // Not during a consistency check: a repeat answered on another song isn't
+            // scored (the song changed, not the listener).
             switch_song: self.current_song.is_some()
                 && self.config.switch_song_every > 0
-                && self.answers_on_song >= self.config.switch_song_every,
+                && self.answers_on_song >= self.config.switch_song_every
+                && !self.pending.is_some_and(|t| t.check_of.is_some()),
             song_effect: if self.config.per_song && self.songs_used() > 1 { self.song_ratio } else { 0.0 },
         }
     }
@@ -756,7 +770,9 @@ impl Session {
             self.trials_since_check += 1;
         }
         // Hearing threshold: told apart below it pulls it down; "all the same" above it
-        // pushes it up.
+        // pushes it up. Ties don't: in a ranking they mostly mean "no preference", and
+        // letting them push it up (even at half the rate) ran it up to its 2 dB limit in
+        // simulation, for sharp listeners too, and cost a lot of quality.
         let pairs: Vec<(f64, bool)> = (0..cands.len())
             .flat_map(|i| (i + 1..cands.len()).map(move |j| (i, j)))
             .map(|(i, j)| (self.dist[cands[i].0][cands[j].0], cands[i].1 != cands[j].1))
@@ -949,6 +965,12 @@ impl Session {
     /// Refit the model. Hyperparameters are re-chosen by evidence as the data grows
     /// (at 4, 8, 16, … answers and every 40), otherwise the previous fit warm-starts.
     fn refit(&mut self) {
+        self.refit_with(true);
+    }
+
+    /// `first_select`: re-choose hyperparameters if there is no fit yet (live sessions;
+    /// a reloaded session has its saved ones).
+    fn refit_with(&mut self, first_select: bool) {
         let m = self.records.len();
         if m == 0 {
             return;
@@ -963,7 +985,7 @@ impl Session {
                     .collect(),
             )
         };
-        let reselect = m >= 4 && (self.fit.is_none() || m.is_power_of_two() || m % 40 == 0);
+        let reselect = m >= 4 && ((first_select && self.fit.is_none()) || m.is_power_of_two() || m % 40 == 0);
         type Best = Option<(f64, f64, f64, f64, Vec<(CandidateId, Option<usize>)>, Fit)>;
         let mut best: Best = None;
         let consider = |sf: f64, ell: f64, ratio: f64, lapse: f64, best: &mut Best| {
@@ -1147,6 +1169,7 @@ impl Session {
         }
 
         let n = self.nodes.len();
+        let slots = self.config.items.clamp(2, MAX_ITEMS);
         let min_distance = 1.2 * self.jnd_db;
         // When developing another profile, stay clearly away from the best one, or the
         // model's pull toward what it already knows is good merges them again.
@@ -1188,7 +1211,6 @@ impl Session {
         }
         // Ranking trials: the most promising challengers that also differ audibly from
         // each other; sometimes one is replaced by the hidden anchor.
-        let slots = self.config.items.clamp(2, MAX_ITEMS);
         let anchor = (slots > 2 && self.rng.random_bool(self.config.anchor_share.clamp(0.0, 1.0)))
             .then(|| self.rng.random_range(0..slots));
         let wanted = slots - 1 - anchor.is_some() as usize;
@@ -1304,6 +1326,47 @@ mod tests {
         // Consistent answers on both songs still point the shared preference at the target.
         let best = back.leaders()[0].id;
         assert!(perceptual_distance(&back.candidate(best).curve, &target) < perceptual_distance(&Genome::flat(0).curve(), &target));
+    }
+
+    #[test]
+    fn saved_sessions_get_current_ranges() {
+        let mut s = Session::new(Config::default(), Some(4));
+        let target = crate::curve::response_curve(&[Filter::new(FilterKind::LowShelf, 105.0, 5.0, 0.71)]);
+        answer_toward(&mut s, &target, 6);
+        let mut v: serde_json::Value = serde_json::from_str(&s.to_json().unwrap()).unwrap();
+        // As saved before the ranges were widened.
+        for c in v["candidates"].as_array_mut().unwrap() {
+            c["genome"]["genes"][0]["gain_range"] = serde_json::json!([-6.0, 6.0]);
+        }
+        let back = Session::from_json(&v.to_string()).unwrap();
+        for id in 0..back.candidate_count() {
+            assert_eq!(back.candidate(id).genome.genes[0].gain_range, (-9.0, 9.0));
+            assert!(perceptual_distance(&back.candidate(id).curve, &s.candidate(id).curve) < 1e-9);
+        }
+        assert_eq!(back.records().len(), 6);
+    }
+
+    #[test]
+    fn no_song_switch_prompt_during_a_check() {
+        let target = crate::curve::response_curve(&[Filter::new(FilterKind::LowShelf, 105.0, 3.0, 0.71)]);
+        let config = Config { switch_song_every: 2, consistency_every: 3, ..Config::default() };
+        let mut s = Session::new(config, Some(9));
+        s.set_song(Some("only"));
+        let mut checks = 0;
+        for _ in 0..30 {
+            let t = s.current_trial();
+            let p = s.progress();
+            if t.check_of.is_some() {
+                checks += 1;
+                assert!(p.answers_on_song >= 2 && !p.switch_song);
+            } else if p.answers_on_song >= 2 {
+                assert!(p.switch_song);
+            }
+            answer_toward(&mut s, &target, 1);
+        }
+        assert!(checks > 0);
+        // Checks on the same song are scored.
+        assert_eq!(s.progress().consistency.1 as usize, checks);
     }
 
     #[test]

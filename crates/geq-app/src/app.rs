@@ -105,6 +105,8 @@ pub struct App {
     /// Seconds of listening since the last break, and of not listening since then.
     since_break: f64,
     idle: f64,
+    /// On a break: (when it started, recommended length in seconds).
+    on_break: Option<(f64, f64)>,
     /// Rank several EQs per trial instead of A/B.
     rank_trials: bool,
 
@@ -160,6 +162,7 @@ impl App {
             places: [None; SLOTS],
             since_break: 0.0,
             idle: 0.0,
+            on_break: None,
             rank_trials: true,
             finalists: vec![],
             chosen: 0,
@@ -596,6 +599,9 @@ impl App {
                 e.play(!e.is_playing());
             }
         }
+        if self.on_break.is_some() && self.screen == Screen::Tuning {
+            return;
+        }
         let abx = match self.verify {
             VerifyPhase::Abx { x_is_a, .. } if self.screen == Screen::Verify => Some(x_is_a),
             _ => None,
@@ -859,10 +865,12 @@ impl App {
                         budget_scale: RANK_BUDGET_SCALE,
                         // A ranking holds several comparisons: rotate songs after fewer.
                         switch_song_every: 6,
+                        // Experiment: learn how often answers are slips (lapse rate).
+                        lapse: None,
                         ..Config::default()
                     }
                 } else {
-                    Config { length: self.length, ..Config::default() }
+                    Config { length: self.length, lapse: None, ..Config::default() }
                 };
                 let start = match (&self.start_eq, self.use_start_eq) {
                     (Some((_, imp)), true) => imp.filters.clone(),
@@ -1032,6 +1040,42 @@ impl App {
         });
     }
 
+    /// Pause, and recommend a rest at least as long as the listening since the last one
+    /// (BS.1116-3 § 4.2), and at least two minutes.
+    fn start_break(&mut self, now: f64) {
+        if let Ok(e) = &self.engine {
+            e.play(false);
+        }
+        self.on_break = Some((now, self.since_break.max(120.0)));
+    }
+
+    /// The break screen, shown instead of the trial while on a break. Returns whether
+    /// it was shown.
+    fn break_ui(&mut self, ui: &mut egui::Ui, now: f64) -> bool {
+        let Some((start, recommended)) = self.on_break else { return false };
+        let elapsed = (now - start).max(0.0);
+        let mmss = |t: f64| format!("{}:{:02}", (t / 60.0) as u64, (t % 60.0) as u64);
+        ui.label(RichText::new("On a break").size(18.0).strong());
+        ui.label(format!("Resting for {} (suggested: at least {}).", mmss(elapsed), mmss(recommended)));
+        ui.add(egui::ProgressBar::new((elapsed / recommended).min(1.0) as f32).desired_width(320.0));
+        let rested = elapsed >= recommended;
+        if rested {
+            ui.colored_label(Color32::LIGHT_GREEN, "Rested: carry on whenever you're ready.");
+        } else {
+            ui.label(RichText::new("Your progress is saved; you can also quit and resume later.").weak());
+        }
+        ui.add_space(8.0);
+        let label = if rested { "Resume listening" } else { "Resume early" };
+        if ui.button(RichText::new(label).size(16.0)).clicked() {
+            if rested {
+                self.since_break = 0.0;
+            }
+            self.on_break = None;
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        true
+    }
+
     fn tuning_ui(&mut self, ui: &mut egui::Ui) {
         let Some(s) = &self.session else { return };
         let p = s.progress();
@@ -1045,9 +1089,9 @@ impl App {
         }
         ui.label(
             RichText::new(format!(
-                "Trial {} · hearing threshold ≈ {:.2} dB · {} profile{} · {} song{}{}{}",
+                "Trial {} · smallest step {:.2} dB · {} profile{} · {} song{}{}{}",
                 p.comparisons + 1,
-                p.jnd_db,
+                1.2 * p.jnd_db,
                 p.profiles,
                 if p.profiles == 1 { "" } else { "s" },
                 p.songs,
@@ -1064,6 +1108,12 @@ impl App {
                 }
             ))
             .weak(),
+        )
+        .on_hover_text(
+            "EQs in a trial always differ by at least this much. It starts at 0.42 dB and \
+             grows when you say you can't hear a difference (or that they all sound the \
+             same). It isn't a measurement of how fine your hearing is: it never goes below \
+             its starting value.",
         );
         let switch_song = p.switch_song.then_some(p.answers_on_song);
         let is_check = self.trial.is_some_and(|t| t.check_of.is_some());
@@ -1072,6 +1122,10 @@ impl App {
         let converged = p.converged;
         ui.add_space(12.0);
 
+        let now = ui.input(|i| i.time);
+        if self.break_ui(ui, now) {
+            return;
+        }
         ui.label(RichText::new(QUESTION).size(18.0).strong());
         ui.add_space(4.0);
         self.ab_buttons(ui, None);
@@ -1091,11 +1145,11 @@ impl App {
                     (self.since_break / 60.0).round()
                 ),
             );
-            if ui.button("Pause for a break").clicked() {
-                if let Ok(e) = &self.engine {
-                    e.play(false);
-                }
+            if ui.button("Take a break now").clicked() {
+                self.start_break(now);
             }
+        } else if ui.small_button("Take a break").on_hover_text("Pause and rest your ears; progress is saved").clicked() {
+            self.start_break(now);
         }
         if let Some(n) = switch_song {
             ui.colored_label(
