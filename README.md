@@ -1,8 +1,9 @@
 # MLEQ
 
-Find an EQ for your headphones by ear. You listen to your own music through two
-unlabelled, loudness-matched EQs, A and B, and say which you prefer. Each answer refines
-a statistical model of your taste, which picks the most informative next comparison.
+Find an EQ for your headphones by ear. You listen to your own music through four
+unlabelled, loudness-matched EQs, A to D, and rank them by which you'd rather keep
+listening to. Each ranking refines a statistical model of your taste, which picks the
+most informative next four. (Simpler A/B trials, two EQs at a time, are also available.)
 When you're happy, the app verifies the result blind
 against no EQ and exports it for Equalizer APO and other parametric EQ hosts.
 
@@ -131,10 +132,11 @@ useful as possible:
   way. (Graded "slightly / clearly" answers were tried and didn't help: the extra
   resolution brought about as much noise as information.) The posterior is a Laplace approximation (Chu & Ghahramani
   2005), with hyperparameters chosen by evidence.
-- **A is the best EQ so far; B is the most promising untried one:** the highest
-  predicted preference plus 2× its uncertainty, among variations of A and of other good
-  candidates and some broader samples. B always differs from A by at least the
-  smallest step (below).
+- **Each ranking holds the best EQ so far and the three most promising untried
+  ones**, in random order: the highest predicted preference plus 2× its uncertainty,
+  among variations of the best and of other good candidates and some broader samples.
+  All four differ from each other by at least the smallest step (below). An A/B trial
+  is the same with one challenger.
 - **"Can't hear a difference"** (A/B) and **"They all sound the same"** (ranking) are
   ties, and they raise the app's difference threshold. EQs shown together always differ
   by at least 1.2× that threshold, the *smallest step* in the stats line. It starts at
@@ -165,8 +167,9 @@ useful as possible:
   dip / shelves-only ideal), against 0.51 / 0.39 when songs are ignored, where the
   search barely improves after its first 40 answers. When songs don't matter, the
   learned per-song part is zero and results are as without it.
-- Every tenth or so comparison repeats an earlier one on the same song with A and B
-  swapped, to measure how consistent your answers are.
+- Every tenth or so trial repeats an earlier comparison on the same song, sides
+  swapped, to measure how consistent your answers are. In ranking sessions it's an A/B
+  trial between the best and worst of a recent ranking.
 - **Listening time** is recorded with each answer for later analysis: seconds of
   actual listening (playing, not paused, scrubbing or loading), how often you switched
   between versions, and whether you changed songs, scrubbed or changed the volume while
@@ -247,9 +250,10 @@ So half the trials as rankings is as good as A/B or better (in an 8-run sweep, a
 of the trials roughly matched A/B, and the full count was better still). The
 simulation assumes judging one of four is as reliable as judging one of two: if it's
 1.5× as noisy (last column), rankings at 50% fall slightly behind on Medium; at 2× they
-lose clearly. A ranking also takes longer than an A/B answer (four to hear, not two);
-the listening time recorded with each answer will tell how much, and so whether half
-the trials really is less time. The hidden anchor costs nothing measurable (without
+lose clearly. A ranking also takes longer than an A/B answer (four to hear, not two),
+so half the trials need not mean less time. Rankings are the default because each
+answer is more deliberate: you pick the one you like most out of four, rather than
+the lesser of two. The hidden anchor costs nothing measurable (without
 it: 0.34, 0.19, 0.12, 0.12 for the typical rows). 3 EQs per trial did worse than 4 at
 the same number of trials.
 
