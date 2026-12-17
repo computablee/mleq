@@ -1,5 +1,10 @@
-//! Real-time playback with two EQ slots (A and B) running in parallel, so switching
-//! between them is an instant, click-free crossfade at the same playback position.
+//! Real-time playback with up to [`SLOTS`] EQ slots running in parallel, so switching
+//! between them happens at the same playback position with every filter already settled.
+//!
+//! Switching is a short dip, not a crossfade: the old version fades out, the new one
+//! fades in (raised-cosine, about 40 ms in all, per ITU-R BS.1116-3 § 4.2 Note 1; BS.1534
+//! also rules out crossfades). A crossfade would let the tonal change itself be heard
+//! during the transition and become a cue.
 //!
 //! The UI thread sends commands over a bounded channel; the audio callback never
 //! blocks and returns replaced buffers to the UI thread to be freed there.
@@ -16,7 +21,10 @@ use std::sync::Arc;
 /// Every chain gets this much headroom so boosts don't clip. Loudness matching is
 /// relative to the flat chain, which also carries it.
 pub const HEADROOM_DB: f64 = -8.0;
-const CROSSFADE_S: f32 = 0.03;
+/// Number of EQ slots (A, B, and for ranking trials C and D).
+pub const SLOTS: usize = 4;
+/// Fade-out, and again fade-in, when switching slots.
+const SWITCH_FADE_S: f32 = 0.02;
 const DIP_S: f32 = 0.008;
 
 enum Cmd {
@@ -24,8 +32,8 @@ enum Cmd {
     Play(bool),
     Seek(usize),
     Loop(Option<(usize, usize)>),
-    /// Replace both slots (with a short dip so the swap can't click) and select one.
-    Slots(Box<[Chain; 2]>, usize),
+    /// Replace all slots (with a short dip so the swap can't click) and select one.
+    Slots(Box<[Chain; SLOTS]>, usize),
     Select(usize),
     Volume(f32),
 }
@@ -34,7 +42,7 @@ enum Garbage {
     #[allow(dead_code)]
     Track(Arc<Track>),
     #[allow(dead_code)]
-    Slots(Box<[Chain; 2]>),
+    Slots(Box<[Chain; SLOTS]>),
 }
 
 #[derive(Default)]
@@ -130,8 +138,11 @@ impl Engine {
         self.send(Cmd::Loop(region.map(|(a, b)| ((a * r) as usize, (b * r) as usize))));
     }
 
-    pub fn set_slots(&mut self, a: Chain, b: Chain, select: usize) {
-        self.send(Cmd::Slots(Box::new([a, b]), select));
+    /// Load up to [`SLOTS`] chains (unused slots play flat) and select one.
+    pub fn set_slots(&mut self, chains: Vec<Chain>, select: usize) {
+        let mut it = chains.into_iter();
+        let slots: [Chain; SLOTS] = std::array::from_fn(|_| it.next().unwrap_or_else(|| Chain::flat(HEADROOM_DB)));
+        self.send(Cmd::Slots(Box::new(slots), select));
     }
 
     pub fn select(&mut self, slot: usize) {
@@ -171,15 +182,18 @@ struct Renderer {
     pos: usize,
     want_play: bool,
     loop_region: Option<(usize, usize)>,
-    slots: Box<[Chain; 2]>,
-    mix: [f32; 2],
+    slots: Box<[Chain; SLOTS]>,
+    /// Slot being heard, and the one asked for. They differ during a switch.
+    current: usize,
     target: usize,
+    /// Switch fade position: 1 = fully up, 0 = silent (the moment the slot changes).
+    switch_phase: f32,
     fade_step: f32,
     /// Transport gain for play/pause/seek/slot-swap dips.
     tgain: f32,
     dip_step: f32,
     pending_seek: Option<usize>,
-    pending_slots: Option<(Box<[Chain; 2]>, usize)>,
+    pending_slots: Option<(Box<[Chain; SLOTS]>, usize)>,
     volume: f32,
 }
 
@@ -193,10 +207,11 @@ impl Renderer {
             pos: 0,
             want_play: false,
             loop_region: None,
-            slots: Box::new([Chain::flat(HEADROOM_DB), Chain::flat(HEADROOM_DB)]),
-            mix: [1.0, 0.0],
+            slots: Box::new(std::array::from_fn(|_| Chain::flat(HEADROOM_DB))),
+            current: 0,
             target: 0,
-            fade_step: 1.0 / (CROSSFADE_S * rate),
+            switch_phase: 1.0,
+            fade_step: 1.0 / (SWITCH_FADE_S * rate),
             tgain: 0.0,
             dip_step: 1.0 / (DIP_S * rate),
             pending_seek: None,
@@ -224,7 +239,7 @@ impl Renderer {
                         let _ = self.garbage.try_send(Garbage::Slots(old));
                     }
                 }
-                Ok(Cmd::Select(s)) => self.target = s.min(1),
+                Ok(Cmd::Select(s)) => self.target = s.min(SLOTS - 1),
                 Ok(Cmd::Volume(v)) => self.volume = v,
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
@@ -252,9 +267,9 @@ impl Renderer {
                 if let Some((s, sel)) = self.pending_slots.take() {
                     let old = std::mem::replace(&mut self.slots, s);
                     let _ = self.garbage.try_send(Garbage::Slots(old));
-                    self.target = sel.min(1);
-                    self.mix = [0.0, 0.0];
-                    self.mix[self.target] = 1.0;
+                    self.target = sel.min(SLOTS - 1);
+                    self.current = self.target;
+                    self.switch_phase = 1.0;
                 }
             }
 
@@ -278,19 +293,27 @@ impl Renderer {
                 _ => (0.0, 0.0),
             };
 
-            for i in 0..2 {
-                let goal = if i == self.target { 1.0 } else { 0.0 };
-                if self.mix[i] < goal {
-                    self.mix[i] = (self.mix[i] + self.fade_step).min(goal);
-                } else if self.mix[i] > goal {
-                    self.mix[i] = (self.mix[i] - self.fade_step).max(goal);
+            // Switch: fade down, change slot at silence, fade up.
+            if self.target != self.current {
+                self.switch_phase = (self.switch_phase - self.fade_step).max(0.0);
+                if self.switch_phase == 0.0 {
+                    self.current = self.target;
+                }
+            } else {
+                self.switch_phase = (self.switch_phase + self.fade_step).min(1.0);
+            }
+            let switch_gain = 0.5 - 0.5 * (std::f32::consts::PI * self.switch_phase).cos();
+            // Every slot runs all the time, so its filters are settled when switched to.
+            let (mut ol, mut or) = (0.0, 0.0);
+            for (i, slot) in self.slots.iter_mut().enumerate() {
+                let (sl, sr) = slot.process(l, r);
+                if i == self.current {
+                    (ol, or) = (sl, sr);
                 }
             }
-            let (al, ar) = self.slots[0].process(l, r);
-            let (bl, br) = self.slots[1].process(l, r);
-            let g = self.tgain * self.volume;
-            let mut ol = (al * self.mix[0] + bl * self.mix[1]) * g;
-            let mut or = (ar * self.mix[0] + br * self.mix[1]) * g;
+            let g = self.tgain * self.volume * switch_gain;
+            ol *= g;
+            or *= g;
             if ol.abs() > 1.0 || or.abs() > 1.0 {
                 self.shared.clipped.store(true, Ordering::Relaxed);
                 ol = ol.clamp(-1.0, 1.0);

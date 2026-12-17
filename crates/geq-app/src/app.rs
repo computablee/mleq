@@ -2,12 +2,12 @@
 //! verification against flat (preference + ABX), and export.
 
 use crate::decode::{self, Track};
-use crate::engine::{Engine, HEADROOM_DB};
+use crate::engine::{Engine, HEADROOM_DB, SLOTS};
 use eframe::egui::{self, Color32, Key, RichText, Vec2};
 use egui_plot::{GridInput, GridMark, Line, Plot};
 use geq_core::curve::{grid, response_curve, Spectrum};
 use geq_core::dsp::{Chain, Filter};
-use geq_core::search::{Answer, Config, Length, Session, Trial};
+use geq_core::search::{Answer, Config, Item, Length, Listening, Session, Trial};
 use geq_core::export::{Format, Profile};
 use geq_core::import::{self, Imported};
 use rand::RngExt;
@@ -17,6 +17,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const PREF_TRIALS: usize = 5;
+/// Ranking sessions plan this share of an A/B session's trials (from simulation; see
+/// the README).
+const RANK_BUDGET_SCALE: f64 = 0.5;
+/// Suggest a break after this much listening (BS.1116-3 § 4.2: sessions of at most
+/// 20–30 minutes).
+const BREAK_AFTER_S: f64 = 20.0 * 60.0;
+
+fn ordinal(n: u8) -> String {
+    match n {
+        1 => "1st".into(),
+        2 => "2nd".into(),
+        3 => "3rd".into(),
+        _ => format!("{n}th"),
+    }
+}
 const ABX_TRIALS: usize = 10;
 
 #[derive(PartialEq)]
@@ -60,11 +75,10 @@ enum VerifyPhase {
     Done { tally: PrefTally, correct: usize },
 }
 
-/// Which of the A/B/X buttons is sounding.
+/// Which button is sounding: a trial position (A, B, C, D) or, in ABX, X.
 #[derive(Clone, Copy, PartialEq)]
 enum Listen {
-    A,
-    B,
+    Slot(usize),
     X,
 }
 
@@ -83,7 +97,18 @@ pub struct App {
     session: Option<Session>,
     trial: Option<Trial>,
     listening: Listen,
-    heard: [bool; 2],
+    /// Positions heard so far in this trial, of `slots_in_use`.
+    heard: [bool; SLOTS],
+    slots_in_use: usize,
+    /// Ranking trials: the place (1 = best) given to each position.
+    places: [Option<u8>; SLOTS],
+    /// Seconds of listening since the last break, and of not listening since then.
+    since_break: f64,
+    idle: f64,
+    /// On a break: (when it started, recommended length in seconds).
+    on_break: Option<(f64, f64)>,
+    /// Rank several EQs per trial instead of A/B.
+    rank_trials: bool,
 
     finalists: Vec<Finalist>,
     chosen: usize,
@@ -100,12 +125,11 @@ pub struct App {
     lock_start_eq: bool,
     status: String,
     clip_warning: f64,
-    /// Tuning answers given since the current track was loaded.
-    answers_on_track: usize,
+    /// How the current comparison is being listened to (see [`Listening`]).
+    listen_stats: Listening,
+    /// Time of the previous frame, and whether audio was actively playing then.
+    last_frame: Option<(f64, bool)>,
 }
-
-/// After this many answers on one track, suggest switching to another.
-const SWITCH_TRACK_HINT_AFTER: usize = 30;
 
 /// The question every preference comparison asks. Phrased for long-term listening on
 /// purpose: in quick A/B switches, brighter and leaner usually sounds "clearer" and wins,
@@ -132,8 +156,14 @@ impl App {
             screen: Screen::Setup,
             session: None,
             trial: None,
-            listening: Listen::A,
-            heard: [false; 2],
+            listening: Listen::Slot(0),
+            heard: [false; SLOTS],
+            slots_in_use: 2,
+            places: [None; SLOTS],
+            since_break: 0.0,
+            idle: 0.0,
+            on_break: None,
+            rank_trials: true,
             finalists: vec![],
             chosen: 0,
             verify: VerifyPhase::Choose,
@@ -146,7 +176,8 @@ impl App {
             lock_start_eq: false,
             status: String::new(),
             clip_warning: 0.0,
-            answers_on_track: 0,
+            listen_stats: Listening::default(),
+            last_frame: None,
         }
     }
 
@@ -168,33 +199,58 @@ impl App {
         Chain::new(filters, rate, gain)
     }
 
-    fn set_slots(&mut self, a: &[Filter], b: &[Filter], select: usize) {
-        let (ca, cb) = (self.chain(a), self.chain(b));
+    fn set_slots(&mut self, eqs: &[Vec<Filter>], select: usize) {
+        let chains = eqs.iter().map(|f| self.chain(f)).collect();
         if let Ok(e) = &mut self.engine {
-            e.set_slots(ca, cb, select);
+            e.set_slots(chains, select);
         }
     }
 
+    /// The EQs of the current tuning trial, in display order.
+    fn trial_eqs(&self) -> Vec<Vec<Filter>> {
+        let (Some(s), Some(t)) = (&self.session, self.trial) else { return vec![] };
+        t.items()
+            .iter()
+            .map(|it| match it {
+                Item::Candidate(c) => s.filters(*c),
+                Item::Anchor => s.anchor_filters(&t),
+            })
+            .collect()
+    }
+
+    /// The current tuning trial is a ranking (more than two EQs, or a hidden anchor).
+    fn is_ranking(&self) -> bool {
+        self.trial.is_some_and(|t| !t.is_pair() || t.anchor.is_some())
+    }
+
+    fn all_heard(&self) -> bool {
+        self.heard[..self.slots_in_use].iter().all(|&h| h)
+    }
+
     fn select(&mut self, l: Listen, x_is_a: bool) {
+        if l != self.listening {
+            self.listen_stats.switches += 1;
+        }
         self.listening = l;
         let slot = match l {
-            Listen::A => 0,
-            Listen::B => 1,
+            Listen::Slot(i) => i.min(self.slots_in_use - 1),
             Listen::X => usize::from(!x_is_a),
         };
-        if matches!(l, Listen::A | Listen::B) {
-            self.heard[slot] = true;
-        } else {
-            self.heard = [true, true];
+        match l {
+            Listen::Slot(_) => self.heard[slot] = true,
+            Listen::X => self.heard = [true; SLOTS],
         }
         if let Ok(e) = &mut self.engine {
             e.select(slot);
         }
     }
 
-    fn reset_listening(&mut self) {
-        self.listening = Listen::A;
-        self.heard = [true, false];
+    fn reset_listening(&mut self, slots: usize) {
+        self.listening = Listen::Slot(0);
+        self.slots_in_use = slots.clamp(2, SLOTS);
+        self.heard = [false; SLOTS];
+        self.heard[0] = true;
+        self.places = [None; SLOTS];
     }
 
     fn save_session(&mut self) {
@@ -227,6 +283,7 @@ impl App {
             ctx.request_repaint();
         });
         self.loading = Some((name, rx));
+        self.listen_stats.fiddled = true;
     }
 
     fn poll_loading(&mut self) {
@@ -242,9 +299,10 @@ impl App {
                     e.play(true);
                 }
                 self.loop_on = false;
-                self.loop_region = (0.0, secs.min(30.0));
+                // Short loops keep judgements on short-term memory (BS.1534-3 § 5.1).
+                self.loop_region = (0.0, secs.min(10.0));
                 self.status = format!("Playing {name}");
-                self.answers_on_track = 0;
+                self.sync_song();
                 self.refresh_slots();
             }
             Err(e) => self.status = format!("Couldn't load {name}: {e}"),
@@ -255,10 +313,13 @@ impl App {
     fn refresh_slots(&mut self) {
         match self.screen {
             Screen::Tuning => {
-                if let (Some(s), Some(t)) = (&self.session, self.trial) {
-                    let (a, b) = (s.filters(t.a), s.filters(t.b));
-                    let sel = usize::from(self.listening == Listen::B);
-                    self.set_slots(&a, &b, sel);
+                let eqs = self.trial_eqs();
+                if !eqs.is_empty() {
+                    let sel = match self.listening {
+                        Listen::Slot(i) => i,
+                        Listen::X => 0,
+                    };
+                    self.set_slots(&eqs, sel);
                 }
             }
             Screen::Verify => self.load_verify_slots(),
@@ -269,8 +330,42 @@ impl App {
 
     // ----- tuning --------------------------------------------------------------------
 
+    /// Tell the session which song is playing: answers are modelled per song.
+    fn sync_song(&mut self) {
+        let path = self.engine.as_ref().ok().and_then(|e| e.track()).map(|t| t.path.to_string_lossy().into_owned());
+        if let Some(s) = &mut self.session {
+            s.set_song(path.as_deref());
+        }
+    }
+
+    /// Count seconds of active listening for the current comparison: playing, and not
+    /// scrubbing or loading. Called every frame.
+    fn track_listening(&mut self, now: f64) {
+        let active = self.screen == Screen::Tuning
+            && self.seek_drag.is_none()
+            && self.loading.is_none()
+            && self.engine.as_ref().is_ok_and(|e| e.is_playing());
+        if let Some((then, was_active)) = self.last_frame {
+            let dt = now - then;
+            if was_active && active {
+                self.listen_stats.seconds += dt;
+                self.since_break += dt;
+                self.idle = 0.0;
+            } else if !active {
+                // A rest at least as long as the listening before it (and over two
+                // minutes) counts as a break (BS.1116-3 § 4.2).
+                self.idle += dt;
+                if self.idle >= self.since_break.max(120.0) {
+                    self.since_break = 0.0;
+                }
+            }
+        }
+        self.last_frame = Some((now, active));
+    }
+
     fn start_session(&mut self, session: Session) {
         self.session = Some(session);
+        self.sync_song();
         self.screen = Screen::Tuning;
         self.next_trial();
         self.save_session();
@@ -282,7 +377,7 @@ impl App {
         let t = s.current_trial();
         let after = s.progress();
         if after.stage > before.stage {
-            self.status = if before.stage_comparisons < s.config.length.stage_budget()[before.stage] {
+            self.status = if before.stage_comparisons < s.stage_budget(before.stage) {
                 format!(
                     "{} settled after {} comparisons: moving on to {}.",
                     before.stage_name, before.stage_comparisons, after.stage_name
@@ -291,17 +386,39 @@ impl App {
                 format!("Moving on to {}.", after.stage_name)
             };
         }
-        let (a, b) = (s.filters(t.a), s.filters(t.b));
         self.trial = Some(t);
-        self.reset_listening();
-        self.set_slots(&a, &b, 0);
+        let eqs = self.trial_eqs();
+        self.reset_listening(eqs.len());
+        self.listen_stats = Listening::default();
+        self.set_slots(&eqs, 0);
+    }
+
+    /// Submit the ranking of the current trial.
+    fn submit_ranking(&mut self, all_same: bool) {
+        self.sync_song();
+        let n = self.slots_in_use;
+        let ranks: Vec<u8> = if all_same {
+            vec![0; n]
+        } else {
+            let Some(r) = self.places[..n].iter().map(|p| p.map(|x| x - 1)).collect::<Option<Vec<u8>>>() else {
+                return;
+            };
+            r
+        };
+        let stats = self.listen_stats;
+        if let Some(s) = &mut self.session {
+            s.rank(&ranks, all_same, Some(stats));
+        }
+        self.save_session();
+        self.next_trial();
     }
 
     fn answer(&mut self, a: Answer) {
+        self.sync_song();
+        let stats = self.listen_stats;
         if let Some(s) = &mut self.session {
-            s.answer(a);
+            s.answer_with(a, Some(stats));
         }
-        self.answers_on_track += 1;
         self.save_session();
         self.next_trial();
     }
@@ -333,8 +450,8 @@ impl App {
             VerifyPhase::Abx { .. } | VerifyPhase::Preference { .. } => (eq, vec![]),
             _ => return,
         };
-        self.reset_listening();
-        self.set_slots(&a, &b, 0);
+        self.reset_listening(2);
+        self.set_slots(&[a, b], 0);
     }
 
     fn verify_answer(&mut self, a: Answer) {
@@ -386,7 +503,7 @@ impl App {
     fn load_audition(&mut self) {
         let eq = self.finalists.get(self.chosen).map(|f| f.filters.clone()).unwrap_or_default();
         let sel = usize::from(!self.audition_eq);
-        self.set_slots(&eq, &[], sel);
+        self.set_slots(&[eq, vec![]], sel);
     }
 
     fn save_one(&mut self, format: Format) {
@@ -453,6 +570,7 @@ impl eframe::App for App {
             }
         }
         ui.ctx().request_repaint_after(Duration::from_millis(100));
+        self.track_listening(ui.input(|i| i.time));
         self.shortcuts(ui);
 
         egui::Panel::bottom("player").show(ui, |ui| self.player_ui(ui));
@@ -481,6 +599,9 @@ impl App {
                 e.play(!e.is_playing());
             }
         }
+        if self.on_break.is_some() && self.screen == Screen::Tuning {
+            return;
+        }
         let abx = match self.verify {
             VerifyPhase::Abx { x_is_a, .. } if self.screen == Screen::Verify => Some(x_is_a),
             _ => None,
@@ -492,20 +613,37 @@ impl App {
             return;
         }
         let x_is_a = abx.unwrap_or(true);
-        if pressed(Key::A) {
-            self.select(Listen::A, x_is_a);
-        }
-        if pressed(Key::B) {
-            self.select(Listen::B, x_is_a);
+        for (i, k) in [Key::A, Key::B, Key::C, Key::D].into_iter().enumerate() {
+            if i < self.slots_in_use && pressed(k) {
+                self.select(Listen::Slot(i), x_is_a);
+            }
         }
         if pressed(Key::X) && abx.is_some() {
             self.select(Listen::X, x_is_a);
         }
         if pressed(Key::Space) {
-            let next = if self.listening == Listen::A { Listen::B } else { Listen::A };
+            let next = match self.listening {
+                Listen::Slot(i) => Listen::Slot((i + 1) % self.slots_in_use),
+                Listen::X => Listen::Slot(0),
+            };
             self.select(next, x_is_a);
         }
-        if abx.is_none() && self.heard == [true, true] {
+        if self.screen == Screen::Tuning && self.is_ranking() {
+            // Only the position being heard can be placed (BS.1534-3 Attachment 2).
+            if let Listen::Slot(i) = self.listening {
+                let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4];
+                for (place, k) in keys.into_iter().enumerate().take(self.slots_in_use) {
+                    if pressed(k) {
+                        self.places[i] = Some(place as u8 + 1);
+                    }
+                }
+            }
+            if pressed(Key::Enter) && self.all_heard() && self.places[..self.slots_in_use].iter().all(Option::is_some) {
+                self.submit_ranking(false);
+            }
+            return;
+        }
+        if abx.is_none() && self.all_heard() {
             for (a, k, _) in ANSWERS {
                 if pressed(k) {
                     match self.screen {
@@ -557,6 +695,7 @@ impl App {
                 if r.drag_stopped() || (r.changed() && !r.dragged()) {
                     engine.seek_seconds(p);
                     self.seek_drag = None;
+                    self.listen_stats.fiddled = true;
                 }
                 ui.label(fmt_time(total));
             });
@@ -565,7 +704,7 @@ impl App {
                 if ui.button("Set start").on_hover_text("Loop start = current position").clicked() {
                     self.loop_region.0 = engine.position_seconds();
                     if self.loop_region.1 <= self.loop_region.0 {
-                        self.loop_region.1 = (self.loop_region.0 + 20.0).min(total);
+                        self.loop_region.1 = (self.loop_region.0 + 10.0).min(total);
                     }
                     changed = true;
                 }
@@ -575,6 +714,7 @@ impl App {
                 }
                 ui.label(format!("{} – {}", fmt_time(self.loop_region.0), fmt_time(self.loop_region.1)));
                 if changed {
+                    self.listen_stats.fiddled = true;
                     let on = self.loop_on && self.loop_region.1 > self.loop_region.0 + 0.5;
                     engine.set_loop(on.then_some(self.loop_region));
                     if on {
@@ -585,6 +725,7 @@ impl App {
                 ui.label("Volume");
                 if ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false)).changed() {
                     engine.set_volume(self.volume);
+                    self.listen_stats.volume_changed = true;
                 }
                 ui.label(RichText::new(format!("→ {}", engine.device_name)).weak());
             });
@@ -679,7 +820,12 @@ impl App {
         ui.label("Judge for long-term listening, not for which sounds more impressive. In quick \
                   switching, the brighter, leaner version tends to sound \"clearer\" and win, but \
                   can become fatiguing after an hour. Ask yourself which you'd rather keep \
-                  listening to, and use a few different tracks across the session.");
+                  listening to.");
+        ui.label("Use several songs: pick 4–6 familiar tracks of different styles and switch \
+                  when asked (about every dozen comparisons). Each recording has its own tonal \
+                  quirks, so what sounds best really does change from song to song. The session \
+                  learns that per-song part separately and builds your EQ from what you like \
+                  across all of them, so changing your mind on a new song is fine.");
         ui.add_space(12.0);
 
         let has_track = self.engine.as_ref().ok().and_then(|e| e.track()).is_some();
@@ -687,18 +833,43 @@ impl App {
             ui.colored_label(Color32::YELLOW, "Load a track from the library first.");
         }
         ui.label(RichText::new("Session length").strong());
-        ui.label(RichText::new("Assuming ~15 s per comparison. Longer sessions get closer, \
-                                especially if your answers are consistent. You can stop early or \
-                                keep going at any point.").weak());
+        ui.label(RichText::new("Assuming ~15 s per A/B comparison and ~30 s per ranking. Longer \
+                                sessions get closer, especially if your answers are consistent. \
+                                You can stop early or keep going at any point.").weak());
+        let scale = if self.rank_trials { RANK_BUDGET_SCALE } else { 1.0 };
+        let unit = if self.rank_trials { "rankings" } else { "comparisons" };
         for l in Length::ALL {
-            ui.radio_value(&mut self.length, l, l.label());
+            let label = match l.total() {
+                Some(n) => format!("{} ({} {unit})", l.label(), (n as f64 * scale).round()),
+                None => l.label().to_string(),
+            };
+            ui.radio_value(&mut self.length, l, label);
         }
+        ui.add_space(8.0);
+        ui.label(RichText::new("Trials").strong());
+        ui.radio_value(
+            &mut self.rank_trials,
+            true,
+            "Rank 4 at a time: fewer, longer trials (each teaches the model more).",
+        );
+        ui.radio_value(&mut self.rank_trials, false, "A/B: compare two at a time.");
         ui.add_space(8.0);
         self.start_eq_ui(ui);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.add_enabled(has_track, egui::Button::new("Start a new session")).clicked() {
-                let config = Config { length: self.length, ..Config::default() };
+                let config = if self.rank_trials {
+                    Config {
+                        length: self.length,
+                        items: 4,
+                        budget_scale: RANK_BUDGET_SCALE,
+                        // A ranking holds several comparisons: rotate songs after fewer.
+                        switch_song_every: 6,
+                        ..Config::default()
+                    }
+                } else {
+                    Config { length: self.length, ..Config::default() }
+                };
                 let start = match (&self.start_eq, self.use_start_eq) {
                     (Some((_, imp)), true) => imp.filters.clone(),
                     _ => vec![],
@@ -780,18 +951,21 @@ impl App {
     fn ab_buttons(&mut self, ui: &mut egui::Ui, x: Option<bool>) {
         let size = Vec2::new(140.0, 90.0);
         ui.horizontal(|ui| {
-            let mut opts = vec![(Listen::A, "A"), (Listen::B, "B")];
+            let names = ["A", "B", "C", "D"];
+            let mut opts: Vec<(Listen, String)> =
+                (0..self.slots_in_use).map(|i| (Listen::Slot(i), names[i].to_string())).collect();
             if x.is_some() {
-                opts.push((Listen::X, "X"));
+                opts.push((Listen::X, "X".into()));
             }
+            let size = if self.slots_in_use > 2 { Vec2::new(110.0, 80.0) } else { size };
             for (l, label) in opts {
                 let on = self.listening == l;
-                let text = RichText::new(label).size(40.0).strong();
+                let text = RichText::new(&label).size(40.0).strong();
                 let mut b = egui::Button::new(text).min_size(size);
                 if on {
                     b = b.fill(ui.visuals().selection.bg_fill);
                 }
-                if ui.add(b).on_hover_text(format!("Listen to {label} (key {label}, Space toggles A/B)")).clicked() {
+                if ui.add(b).on_hover_text(format!("Listen to {label} (key {label}; Space moves to the next)")).clicked() {
                     self.select(l, x.unwrap_or(true));
                 }
             }
@@ -799,7 +973,7 @@ impl App {
     }
 
     fn verdict_buttons(&mut self, ui: &mut egui::Ui) -> Option<Answer> {
-        let ready = self.heard == [true, true];
+        let ready = self.all_heard();
         if !ready {
             ui.label(RichText::new("Listen to both A and B before answering.").weak());
         }
@@ -815,6 +989,91 @@ impl App {
         out
     }
 
+    /// Placing each EQ of a ranking trial. Only the one being heard can be placed.
+    fn ranking_controls(&mut self, ui: &mut egui::Ui) {
+        let n = self.slots_in_use;
+        ui.label(
+            RichText::new(format!(
+                "Rank them: while listening to one, press 1–{n} for its place (1 = best). Ties \
+                 are fine: give two the same place. Enter submits."
+            ))
+            .weak(),
+        );
+        let names = ["A", "B", "C", "D"];
+        let current = match self.listening {
+            Listen::Slot(i) => Some(i),
+            Listen::X => None,
+        };
+        egui::Grid::new("ranking").spacing([8.0, 6.0]).show(ui, |ui| {
+            for i in 0..n {
+                ui.label(RichText::new(names[i]).size(18.0).strong());
+                for place in 1..=n as u8 {
+                    let on = self.places[i] == Some(place);
+                    let text = RichText::new(ordinal(place)).size(15.0);
+                    let b = egui::Button::new(text).selected(on).min_size(Vec2::new(52.0, 30.0));
+                    let resp = ui
+                        .add_enabled(current == Some(i), b)
+                        .on_disabled_hover_text(format!("Listen to {} to place it", names[i]));
+                    if resp.clicked() {
+                        self.places[i] = Some(place);
+                    }
+                }
+                ui.end_row();
+            }
+        });
+        let ready = self.all_heard();
+        let complete = self.places[..n].iter().all(Option::is_some);
+        if !ready {
+            ui.label(RichText::new("Listen to every version before submitting.").weak());
+        }
+        ui.horizontal(|ui| {
+            let submit = egui::Button::new(RichText::new("Submit ranking ▸").size(16.0)).min_size(Vec2::new(0.0, 36.0));
+            if ui.add_enabled(ready && complete, submit).clicked() {
+                self.submit_ranking(false);
+            }
+            let same = egui::Button::new(RichText::new("They all sound the same").size(16.0)).min_size(Vec2::new(0.0, 36.0));
+            if ui.add_enabled(ready, same).clicked() {
+                self.submit_ranking(true);
+            }
+        });
+    }
+
+    /// Pause, and recommend a rest at least as long as the listening since the last one
+    /// (BS.1116-3 § 4.2), and at least two minutes.
+    fn start_break(&mut self, now: f64) {
+        if let Ok(e) = &self.engine {
+            e.play(false);
+        }
+        self.on_break = Some((now, self.since_break.max(120.0)));
+    }
+
+    /// The break screen, shown instead of the trial while on a break. Returns whether
+    /// it was shown.
+    fn break_ui(&mut self, ui: &mut egui::Ui, now: f64) -> bool {
+        let Some((start, recommended)) = self.on_break else { return false };
+        let elapsed = (now - start).max(0.0);
+        let mmss = |t: f64| format!("{}:{:02}", (t / 60.0) as u64, (t % 60.0) as u64);
+        ui.label(RichText::new("On a break").size(18.0).strong());
+        ui.label(format!("Resting for {} (suggested: at least {}).", mmss(elapsed), mmss(recommended)));
+        ui.add(egui::ProgressBar::new((elapsed / recommended).min(1.0) as f32).desired_width(320.0));
+        let rested = elapsed >= recommended;
+        if rested {
+            ui.colored_label(Color32::LIGHT_GREEN, "Rested: carry on whenever you're ready.");
+        } else {
+            ui.label(RichText::new("Your progress is saved; you can also quit and resume later.").weak());
+        }
+        ui.add_space(8.0);
+        let label = if rested { "Resume listening" } else { "Resume early" };
+        if ui.button(RichText::new(label).size(16.0)).clicked() {
+            if rested {
+                self.since_break = 0.0;
+            }
+            self.on_break = None;
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        true
+    }
+
     fn tuning_ui(&mut self, ui: &mut egui::Ui) {
         let Some(s) = &self.session else { return };
         let p = s.progress();
@@ -823,45 +1082,81 @@ impl App {
         if let Some(total) = p.planned {
             ui.add(
                 egui::ProgressBar::new((p.comparisons as f32 / total as f32).min(1.0))
-                    .text(format!("{} / {total} comparisons", p.comparisons)),
+                    .text(format!("{} / {total} trials", p.comparisons)),
             );
         }
         ui.label(
             RichText::new(format!(
-                "Comparison {} · hearing threshold ≈ {:.2} dB · {} profile{}{}",
+                "Trial {} · smallest step {:.2} dB · {} profile{} · {} song{}{}{}",
                 p.comparisons + 1,
-                p.jnd_db,
+                1.2 * p.jnd_db,
                 p.profiles,
                 if p.profiles == 1 { "" } else { "s" },
+                p.songs,
+                if p.songs == 1 { "" } else { "s" },
                 if p.consistency.1 > 0 {
                     format!(" · consistency {}/{}", p.consistency.0, p.consistency.1)
+                } else {
+                    String::new()
+                },
+                if p.anchors.1 > 0 {
+                    format!(" · anchors spotted {}/{}", p.anchors.0, p.anchors.1)
                 } else {
                     String::new()
                 }
             ))
             .weak(),
+        )
+        .on_hover_text(
+            "EQs in a trial always differ by at least this much. It starts at 0.42 dB and \
+             grows when you say you can't hear a difference (or that they all sound the \
+             same). It isn't a measurement of how fine your hearing is: it never goes below \
+             its starting value.",
         );
+        let switch_song = p.switch_song.then_some(p.answers_on_song);
         let is_check = self.trial.is_some_and(|t| t.check_of.is_some());
         let last = p.is_last_stage;
         let finished = p.finished;
         let converged = p.converged;
         ui.add_space(12.0);
 
+        let now = ui.input(|i| i.time);
+        if self.break_ui(ui, now) {
+            return;
+        }
         ui.label(RichText::new(QUESTION).size(18.0).strong());
         ui.add_space(4.0);
         self.ab_buttons(ui, None);
         ui.add_space(8.0);
-        if let Some(a) = self.verdict_buttons(ui) {
+        if self.is_ranking() {
+            self.ranking_controls(ui);
+        } else if let Some(a) = self.verdict_buttons(ui) {
             self.answer(a);
         }
-        if self.answers_on_track >= SWITCH_TRACK_HINT_AFTER {
-            ui.label(
-                RichText::new(format!(
-                    "{} answers on this track: consider switching to a different song, so the EQ \
-                     suits your music rather than one recording.",
-                    self.answers_on_track
-                ))
-                .weak(),
+        if self.since_break >= BREAK_AFTER_S {
+            ui.colored_label(
+                Color32::YELLOW,
+                format!(
+                    "You've been listening for {} minutes. Take a break at least as long before \
+                     carrying on: judgements drift as ears tire (ITU-R BS.1116 § 4.2). Your \
+                     progress is saved.",
+                    (self.since_break / 60.0).round()
+                ),
+            );
+            if ui.button("Take a break now").clicked() {
+                self.start_break(now);
+            }
+        } else if ui.small_button("Take a break").on_hover_text("Pause and rest your ears; progress is saved").clicked() {
+            self.start_break(now);
+        }
+        if let Some(n) = switch_song {
+            ui.colored_label(
+                Color32::YELLOW,
+                format!(
+                    "{n} answers on this song: time to switch to a different one from the library. \
+                     Every recording has its own tonal quirks; spreading answers over several \
+                     songs lets them average out."
+                ),
             );
         }
         if is_check {
