@@ -58,15 +58,15 @@ A candidate is a list of *genes*. Each gene holds one filter and closed ranges f
 
 | # | Type | Initial $F$, $Q$ | Gain range (dB) | Stage 1: $F$ / $Q$ | Stage 2: $F$ / $Q$ | Stage 3: $F$ / $Q$ |
 |---|---|---|---|---|---|---|
-| 1 | Low shelf | 105, 0.71 | −6…6 | 105 / 0.5–1.0 | 105 / 0.5–1.0 | 60–200 / 0.5–1.0 |
-| 2 | Peak | 3000, 0.8 | −5…5 | 3000 / 0.8 | 3000 / 0.8 | 2000–4500 / 0.5–1.5 |
-| 3 | High shelf | 6000, 0.71 | −6…6 | 6000 / 0.5–1.0 | 6000 / 0.5–1.0 | 4000–12000 / 0.5–1.0 |
+| 1 | Low shelf | 105, 0.71 | −9…9 | 105 / 0.5–1.0 | 105 / 0.5–1.0 | 60–200 / 0.5–1.0 |
+| 2 | Peak | 3000, 0.8 | −7.5…7.5 | 3000 / 0.8 | 3000 / 0.8 | 2000–4500 / 0.5–1.5 |
+| 3 | High shelf | 6000, 0.71 | −9…9 | 6000 / 0.5–1.0 | 6000 / 0.5–1.0 | 4000–12000 / 0.5–1.0 |
 | 4 | Peak | 250, 1.2 | −5…5 | — | 180–350 / 1.2 | 150–400 / 0.7–3.0 |
 | 5 | Peak | 1000, 1.2 | −4…4 | — | 700–1500 / 1.2 | 600–1800 / 0.7–3.0 |
 | 6 | Peak | 4500, 2.0 | −6…4 | — | 3500–6000 / 2.0 | 3000–6500 / 0.7–4.0 |
 | 7 | Peak | 7500, 2.5 | −6…4 | — | 6000–10000 / 2.5 | 5500–11000 / 0.7–4.0 |
 
-All template gains start at 0 dB. A candidate in stage $s$ carries the template genes of stage $s$.
+All template gains start at 0 dB. A candidate in stage $s$ carries the template genes of stage $s$. When a saved session is loaded, every candidate is re-extended to the session's current stage (§2.3), so its genes take the current template ranges; values are unchanged.
 
 ### 2.3 Stages
 
@@ -424,6 +424,7 @@ The pruned profile is compared blind against no EQ, both loudness matched (§4.1
 | Seek/load fade | 8 ms, linear |
 | Default excerpt | first 10 s, looped |
 | Initial JND $\theta_J$ / update rate / clamp | 0.35 dB / 0.35 / [0.15, 2] dB |
+| Stage-1 gain ranges (bass shelf / presence / treble shelf) | ±9 / ±7.5 / ±9 dB |
 | Challenger separation | $1.2\,\theta_J$ |
 | Exploration weight (UCB) | 2.0 |
 | $\sigma_f$ grid | 2, 4, 8, 16 |

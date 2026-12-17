@@ -1087,9 +1087,9 @@ impl App {
         }
         ui.label(
             RichText::new(format!(
-                "Trial {} · hearing threshold ≈ {:.2} dB · {} profile{} · {} song{}{}{}",
+                "Trial {} · smallest step {:.2} dB · {} profile{} · {} song{}{}{}",
                 p.comparisons + 1,
-                p.jnd_db,
+                1.2 * p.jnd_db,
                 p.profiles,
                 if p.profiles == 1 { "" } else { "s" },
                 p.songs,
@@ -1106,6 +1106,12 @@ impl App {
                 }
             ))
             .weak(),
+        )
+        .on_hover_text(
+            "EQs in a trial always differ by at least this much. It starts at 0.42 dB and \
+             grows when you say you can't hear a difference (or that they all sound the \
+             same). It isn't a measurement of how fine your hearing is: it never goes below \
+             its starting value.",
         );
         let switch_song = p.switch_song.then_some(p.answers_on_song);
         let is_check = self.trial.is_some_and(|t| t.check_of.is_some());

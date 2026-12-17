@@ -189,6 +189,16 @@ fn bassy_dip() -> Vec<Filter> {
     ]
 }
 
+/// Like headphones far too bright and thin for the listener: wants more than the
+/// stage-1 ranges allow (bass shelf ±6, presence ±5 dB).
+fn dark_strong() -> Vec<Filter> {
+    vec![
+        Filter::new(LowShelf, 105.0, 8.5, 0.71),
+        Filter::new(Peak, 3000.0, -7.0, 0.8),
+        Filter::new(HighShelf, 6000.0, -3.0, 0.71),
+    ]
+}
+
 fn bright() -> Vec<Filter> {
     vec![
         Filter::new(LowShelf, 105.0, -1.5, 0.71),
@@ -601,7 +611,12 @@ fn benchmark_ranking() {
         _ => vec![Length::Short, Length::Medium],
     };
     let sharp = env("GEQ_LISTENER").as_deref() == Some("sharp");
-    for (ideal_name, ideal) in [("bassy_dip", bassy_dip()), ("bright", bright())] {
+    let wanted = env("GEQ_IDEALS").unwrap_or("bassy_dip,bright".into());
+    let ideals: Vec<(&str, Vec<Filter>)> = [("bassy_dip", bassy_dip()), ("bright", bright()), ("dark_strong", dark_strong())]
+        .into_iter()
+        .filter(|(n, _)| wanted.split(',').any(|w| w == *n))
+        .collect();
+    for (ideal_name, ideal) in ideals {
         for &length in &lengths {
             for &(items, anchor_share, scale) in &variants {
                 let mut finals = vec![];

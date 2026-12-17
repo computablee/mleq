@@ -133,10 +133,17 @@ useful as possible:
   2005), with hyperparameters chosen by evidence.
 - **A is the best EQ so far; B is the most promising untried one:** the highest
   predicted preference plus 2× its uncertainty, among variations of A and of other good
-  candidates and some broader samples. B always differs from A by more than your
-  hearing threshold.
-- **"Can't hear a difference"** is a tie and teaches the app your hearing threshold
-  (JND).
+  candidates and some broader samples. B always differs from A by at least the
+  smallest step (below).
+- **"Can't hear a difference"** (A/B) and **"They all sound the same"** (ranking) are
+  ties, and they raise the app's difference threshold. EQs shown together always differ
+  by at least 1.2× that threshold, the *smallest step* in the stats line. It starts at
+  0.35 dB (a 0.42 dB step) and in practice only rises: telling two EQs apart would lower
+  it only for a pair closer than the threshold, which is never shown. So it's a lower
+  limit on step size, not a measurement of your hearing. Two alternatives were tried in
+  simulation and rejected: letting ties in a ranking raise it too (it ran to its 2 dB
+  limit, for sharp listeners as well) and keeping ranked EQs at least 0.8–1.2 dB apart
+  (fine-tuning near the best needs small steps).
 - **"No preference"** is a genuine tie. EQs that sound clearly different but are rated
   about as good as the best are offered as separate profiles at the end (up to three).
   In stage 1, about 30% of comparisons go to finding and developing such an
@@ -183,6 +190,11 @@ The search space grows in stages, so early comparisons only decide broad questio
 | 1. Tonal balance | Bass and treble shelf level and slope (Q), presence peak level | 80 | 60 | 50 |
 | 2. Bands | + warmth, midrange, harshness and sibilance peaks (level, nearby frequency) | – | 100 | 90 |
 | 3. Refinement | Frequencies and Qs unlocked; up to 3 narrow peaks can be added or removed | – | – | 100 |
+
+Stage-1 levels reach ±9 dB for the shelves and ±7.5 dB for the presence peak: on
+headphones far from your taste (say, much too bright and thin), narrower limits (±6 /
+±5 dB) left the result pinned at the edge in simulation, and the wider ones cost nothing
+for listeners who need less. Saved sessions pick up range changes when loaded.
 
 A new stage starts with its new filters at 0 dB, so every EQ heard so far sounds the
 same and the model carries over unchanged. Later stages keep re-adjusting earlier

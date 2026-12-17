@@ -176,11 +176,15 @@ const SHELF_Q: (f64, f64) = (0.5, 1.0);
 /// The non-structural genes that exist at `stage` (0-based), with their ranges.
 fn template(stage: usize) -> Vec<Gene> {
     use FilterKind::*;
+    // Broad balance can need a lot on headphones far from the listener's taste (e.g.
+    // much too bright and thin). With ±6 / ±5 dB, a listener wanting +8.5 dB bass and
+    // −7 dB presence ended pinned at the limits in simulation; 1.5× the range fixed
+    // that and cost nothing for listeners needing less.
     let mut g = vec![
         // Shelf slope (Q) is free from the start: it's part of the broad balance.
-        Gene::fixed(LowShelf, 105.0, 0.71, (-6.0, 6.0)).with_ranges((105.0, 105.0), SHELF_Q),
-        Gene::fixed(Peak, 3000.0, 0.8, (-5.0, 5.0)),
-        Gene::fixed(HighShelf, 6000.0, 0.71, (-6.0, 6.0)).with_ranges((6000.0, 6000.0), SHELF_Q),
+        Gene::fixed(LowShelf, 105.0, 0.71, (-9.0, 9.0)).with_ranges((105.0, 105.0), SHELF_Q),
+        Gene::fixed(Peak, 3000.0, 0.8, (-7.5, 7.5)),
+        Gene::fixed(HighShelf, 6000.0, 0.71, (-9.0, 9.0)).with_ranges((6000.0, 6000.0), SHELF_Q),
     ];
     if stage >= 1 {
         g.extend([
