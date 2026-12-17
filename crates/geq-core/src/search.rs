@@ -504,6 +504,12 @@ impl Session {
         }
     }
 
+    /// The model's current scales: preference scale σf, length scale ℓ (dB) and the
+    /// per-song ratio ρ (for analysis).
+    pub fn model_scales(&self) -> (f64, f64, f64) {
+        (self.sigma_f, self.ell, self.song_ratio)
+    }
+
     pub fn rating_sd(&self, id: CandidateId) -> f64 {
         self.var.get(id).map(|v| v.max(0.0).sqrt()).unwrap_or(self.sigma_f)
     }

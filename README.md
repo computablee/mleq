@@ -95,8 +95,9 @@ and windowing system.
    it becomes fatiguing over an evening.
 
    **Take a break when asked.** After 20 minutes of listening the app suggests a
-   break at least as long (ears tire, and judgements drift with them). Progress is
-   saved, so you can also stop and resume later.
+   break at least as long (ears tire, and judgements drift with them); **Take a break**
+   starts one at any time, pausing playback and timing the rest. Progress is saved, so
+   you can also stop and resume later.
 
    **Switch songs when asked** (every 12 A/B answers or 6 rankings). Every recording has its own tonal
    quirks (it was mixed on different speakers and headphones), so what sounds best
