@@ -607,12 +607,16 @@ fn benchmark_ranking() {
                 let mut finals = vec![];
                 let mut trials = 0;
                 let mut anchors = (0, 0);
+                let mut jnds = vec![];
                 for seed in 0..seeds {
                     let mut listener = FakeListener::new(&[&ideal], seed);
                     listener.rank_noise = rank_noise;
                     listener.l1 = env("GEQ_L1").is_some_and(|v| v == "1");
                     if sharp {
                         (listener.jnd, listener.noise, listener.indifference) = (0.15, 0.08, 0.04);
+                    }
+                    if let Some(j) = env("GEQ_JND").and_then(|v| v.parse().ok()) {
+                        listener.jnd = j;
                     }
                     let config = Config {
                         length,
@@ -631,16 +635,18 @@ fn benchmark_ranking() {
                     finals.push(-listener.utility(&s.candidate(s.leaders()[0].id).curve) / flat);
                     let a = s.progress().anchors;
                     anchors = (anchors.0 + a.0, anchors.1 + a.1);
+                    jnds.push(s.progress().jnd_db);
                 }
                 let mean = finals.iter().sum::<f64>() / finals.len() as f64;
                 println!(
-                    "{ideal_name:9} {} {:6} {} EQs/trial, anchor {:.2}: {trials:3} trials -> {mean:.2}  (anchors ranked last {}/{})",
+                    "{ideal_name:9} {} {:6} {} EQs/trial, anchor {:.2}: {trials:3} trials -> {mean:.2}  (anchors ranked last {}/{}, threshold {:.2})",
                     if sharp { "sharp  " } else { "typical" },
                     format!("{length:?}"),
                     items,
                     anchor_share,
                     anchors.0,
-                    anchors.1
+                    anchors.1,
+                    jnds.iter().sum::<f64>() / jnds.len() as f64
                 );
             }
         }

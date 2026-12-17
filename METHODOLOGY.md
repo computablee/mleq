@@ -188,7 +188,7 @@ Seeking, loop wrap-around and loading a new trial's stimuli are done under a sep
 ### 4.3 Excerpts and listening protocol
 
 - **Excerpts:** the excerpt loops; by default it is the first 10 s of the track, and the listener may move the loop. The listener uses several recordings (4–6 recommended) of different styles.
-- **Song rotation:** after 12 answers on one recording (6 in ranking sessions), a change of recording is requested.
+- **Song rotation:** after 12 answers on one recording (6 in ranking sessions), a change of recording is requested, except while a consistency check (§8) is pending, so that checks are answered on the recording of the trial they repeat.
 - **Breaks:** cumulative active listening (playback running, not seeking or loading) is timed. After 20 minutes a break is requested. The count resets after a pause at least as long as the listening since the last break, and at least 120 s.
 - **Recorded with each answer, not used by the model:**
   - active listening time in seconds;

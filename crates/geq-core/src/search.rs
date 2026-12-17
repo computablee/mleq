@@ -532,9 +532,12 @@ impl Session {
             converged: self.stage + 1 >= stage_count && self.stage_converged(),
             songs: self.songs_used(),
             answers_on_song: self.answers_on_song,
+            // Not during a consistency check: a repeat answered on another song isn't
+            // scored (the song changed, not the listener).
             switch_song: self.current_song.is_some()
                 && self.config.switch_song_every > 0
-                && self.answers_on_song >= self.config.switch_song_every,
+                && self.answers_on_song >= self.config.switch_song_every
+                && !self.pending.is_some_and(|t| t.check_of.is_some()),
             song_effect: if self.config.per_song && self.songs_used() > 1 { self.song_ratio } else { 0.0 },
         }
     }
@@ -741,7 +744,9 @@ impl Session {
             self.trials_since_check += 1;
         }
         // Hearing threshold: told apart below it pulls it down; "all the same" above it
-        // pushes it up.
+        // pushes it up. Ties don't: in a ranking they mostly mean "no preference", and
+        // letting them push it up (even at half the rate) ran it up to its 2 dB limit in
+        // simulation, for sharp listeners too, and cost a lot of quality.
         let pairs: Vec<(f64, bool)> = (0..cands.len())
             .flat_map(|i| (i + 1..cands.len()).map(move |j| (i, j)))
             .map(|(i, j)| (self.dist[cands[i].0][cands[j].0], cands[i].1 != cands[j].1))
@@ -1277,6 +1282,29 @@ mod tests {
         // Consistent answers on both songs still point the shared preference at the target.
         let best = back.leaders()[0].id;
         assert!(perceptual_distance(&back.candidate(best).curve, &target) < perceptual_distance(&Genome::flat(0).curve(), &target));
+    }
+
+    #[test]
+    fn no_song_switch_prompt_during_a_check() {
+        let target = crate::curve::response_curve(&[Filter::new(FilterKind::LowShelf, 105.0, 3.0, 0.71)]);
+        let config = Config { switch_song_every: 2, consistency_every: 3, ..Config::default() };
+        let mut s = Session::new(config, Some(9));
+        s.set_song(Some("only"));
+        let mut checks = 0;
+        for _ in 0..30 {
+            let t = s.current_trial();
+            let p = s.progress();
+            if t.check_of.is_some() {
+                checks += 1;
+                assert!(p.answers_on_song >= 2 && !p.switch_song);
+            } else if p.answers_on_song >= 2 {
+                assert!(p.switch_song);
+            }
+            answer_toward(&mut s, &target, 1);
+        }
+        assert!(checks > 0);
+        // Checks on the same song are scored.
+        assert_eq!(s.progress().consistency.1 as usize, checks);
     }
 
     #[test]
